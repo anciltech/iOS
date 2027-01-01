@@ -24,7 +24,7 @@ extension WatchHomeViewModel {
     private var configuredServerIds: [String] {
         watchConfig.items.flatMap { item -> [String] in
             item.type == .folder ? (item.items ?? []).map(\.serverId) : [item.serverId]
-        }.filter { !$0.isEmpty }
+        }.filter { !$0.isEmpty && !hiddenServerIds.contains($0) }
     }
 
     /// The server name to show as a subtitle for an item, only when the config spans multiple servers.
@@ -33,7 +33,20 @@ extension WatchHomeViewModel {
         return Current.servers.server(forServerIdentifier: item.serverId)?.info.name
     }
 
+    // MARK: What is shown
+
+    var visibleItems: [VisibleMagicItem] {
+        watchConfig.items.visible(hidingServerIds: hiddenServerIds)
+    }
+
+    func visibleItems(inFolder folderId: String) -> [VisibleMagicItem] {
+        guard let index = folderIndex(withId: folderId) else { return [] }
+        return (watchConfig.items[index].items ?? []).visible(hidingServerIds: hiddenServerIds)
+    }
+
     // MARK: Root-level mutations (mirror iPhone WatchConfigurationViewModel)
+
+    // Moving and deleting go by an item's place among the visible ones.
 
     func addItem(_ item: MagicItem, info: MagicItem.Info?) {
         watchConfig.items.append(item)
@@ -60,8 +73,17 @@ extension WatchHomeViewModel {
     /// Replace an item (or folder) in place, wherever it lives (root or inside a folder), preserving a
     /// folder's children. Used for name/icon edits — the caller passes a fully-built item so all other
     /// customization (colors, confirmation) and the action are preserved.
-    func updateItem(_ item: MagicItem, info: MagicItem.Info?) {
-        if let index = watchConfig.items.firstIndex(where: { $0.id == item.id && $0.serverId == item.serverId }) {
+    func updateItem(_ item: MagicItem, at index: Int? = nil, inFolder folderId: String? = nil, info: MagicItem.Info?) {
+        if let folderId {
+            guard let folderIndex = folderIndex(withId: folderId),
+                  var items = watchConfig.items[folderIndex].items,
+                  let index = items.storedIndex(of: item, preferring: index) else { return }
+            items[index] = item
+            watchConfig.items[folderIndex].items = items
+            seedInfo(info, for: item)
+            return
+        }
+        if let index = watchConfig.items.storedIndex(of: item, preferring: index) {
             var updated = item
             if item.type == .folder {
                 updated.items = watchConfig.items[index].items
@@ -83,23 +105,25 @@ extension WatchHomeViewModel {
     }
 
     func deleteItem(at offsets: IndexSet) {
-        watchConfig.items.remove(atOffsets: offsets)
+        watchConfig.items.removeVisible(atOffsets: offsets, hidingServerIds: hiddenServerIds)
     }
 
     func moveItem(from source: IndexSet, to destination: Int) {
-        watchConfig.items.move(fromOffsets: source, toOffset: destination)
+        watchConfig.items.moveVisible(
+            fromOffsets: source,
+            toOffset: destination,
+            hidingServerIds: hiddenServerIds
+        )
     }
 
     /// Move a root item one position up/down. Drag-to-reorder is unreliable on watchOS, so the edit
     /// UI drives reordering with explicit arrows.
     func moveItemUp(at index: Int) {
-        guard index > 0, index < watchConfig.items.count else { return }
-        watchConfig.items.move(fromOffsets: IndexSet(integer: index), toOffset: index - 1)
+        moveItem(from: IndexSet(integer: index), to: index - 1)
     }
 
     func moveItemDown(at index: Int) {
-        guard index >= 0, index < watchConfig.items.count - 1 else { return }
-        watchConfig.items.move(fromOffsets: IndexSet(integer: index), toOffset: index + 2)
+        moveItem(from: IndexSet(integer: index), to: index + 2)
     }
 
     // MARK: Folder-scoped mutations
@@ -118,7 +142,7 @@ extension WatchHomeViewModel {
         guard let index = watchConfig.items.firstIndex(where: { $0.type == .folder && $0.id == folderId }) else { return }
         var folder = watchConfig.items[index]
         var items = folder.items ?? []
-        items.remove(atOffsets: offsets)
+        items.removeVisible(atOffsets: offsets, hidingServerIds: hiddenServerIds)
         folder.items = items
         watchConfig.items[index] = folder
     }
@@ -127,34 +151,30 @@ extension WatchHomeViewModel {
         guard let index = watchConfig.items.firstIndex(where: { $0.type == .folder && $0.id == folderId }) else { return }
         var folder = watchConfig.items[index]
         var items = folder.items ?? []
-        items.move(fromOffsets: source, toOffset: destination)
+        items.moveVisible(fromOffsets: source, toOffset: destination, hidingServerIds: hiddenServerIds)
         folder.items = items
         watchConfig.items[index] = folder
     }
 
     func moveItemUpInFolder(folderId: String, at index: Int) {
-        guard let folderIndex = watchConfig.items.firstIndex(where: { $0.type == .folder && $0.id == folderId }) else { return }
-        var folder = watchConfig.items[folderIndex]
-        var items = folder.items ?? []
-        guard index > 0, index < items.count else { return }
-        items.move(fromOffsets: IndexSet(integer: index), toOffset: index - 1)
-        folder.items = items
-        watchConfig.items[folderIndex] = folder
+        moveItemWithinFolder(folderId: folderId, from: IndexSet(integer: index), to: index - 1)
     }
 
     func moveItemDownInFolder(folderId: String, at index: Int) {
-        guard let folderIndex = watchConfig.items.firstIndex(where: { $0.type == .folder && $0.id == folderId }) else { return }
-        var folder = watchConfig.items[folderIndex]
-        var items = folder.items ?? []
-        guard index >= 0, index < items.count - 1 else { return }
-        items.move(fromOffsets: IndexSet(integer: index), toOffset: index + 2)
-        folder.items = items
-        watchConfig.items[folderIndex] = folder
+        moveItemWithinFolder(folderId: folderId, from: IndexSet(integer: index), to: index + 2)
     }
 
     /// Remove an item (or folder) wherever it lives — the root or inside a folder.
-    func removeItem(_ item: MagicItem) {
-        if let index = watchConfig.items.firstIndex(where: { $0.id == item.id && $0.serverId == item.serverId }) {
+    func removeItem(_ item: MagicItem, at index: Int? = nil, inFolder folderId: String? = nil) {
+        if let folderId {
+            guard let folderIndex = folderIndex(withId: folderId),
+                  var items = watchConfig.items[folderIndex].items,
+                  let index = items.storedIndex(of: item, preferring: index) else { return }
+            items.remove(at: index)
+            watchConfig.items[folderIndex].items = items
+            return
+        }
+        if let index = watchConfig.items.storedIndex(of: item, preferring: index) {
             watchConfig.items.remove(at: index)
             return
         }
@@ -167,6 +187,10 @@ extension WatchHomeViewModel {
             watchConfig.items[folderIndex] = updatedFolder
             return
         }
+    }
+
+    private func folderIndex(withId folderId: String) -> Int? {
+        watchConfig.items.firstIndex(where: { $0.type == .folder && $0.id == folderId })
     }
 
     // MARK: Persistence
@@ -253,7 +277,7 @@ extension WatchHomeViewModel {
         let allowedDomains = Set(Domain.watchAddable.map(\.rawValue))
         let magicItemProvider = Current.magicItemProvider()
         magicItemProvider.loadInformation { entitiesPerServer in
-            let groups: [WatchConfigAvailableItems.ServerGroup] = Current.servers.all.map { server in
+            let groups: [WatchConfigAvailableItems.ServerGroup] = Current.servers.shownOnWatch.map { server in
                 let serverId = server.identifier.rawValue
                 let serverPrefix = "\(server.info.name)\(EntityContextSubtitle.separator)"
                 let excluded = HAAppEntity.watchExcludedEntityIds(serverId: serverId)
@@ -288,9 +312,8 @@ extension WatchHomeViewModel {
     /// areas hold no watch-compatible entity are omitted entirely, so the flow never offers a dead
     /// entry. `completion` is always delivered on the main queue.
     func fetchAvailableAreas(completion: @escaping ([WatchAddableAreaGroup]) -> Void) {
-        let servers = Current.servers.all
         Self.availableAreasQueue.async {
-            let groups = WatchAddableAreaGroup.make(servers: servers)
+            let groups = WatchAddableAreaGroup.make(servers: Current.servers.shownOnWatch)
             DispatchQueue.main.async {
                 completion(groups)
             }

@@ -228,15 +228,6 @@ struct TableSchemaTests {
         )
     }
 
-    @Test("NotificationCategoryTable schema validation")
-    func notificationCategoryTableSchema() throws {
-        try verifyTableSchema(
-            table: NotificationCategoryTable(),
-            expectedTableName: GRDBDatabaseTable.notificationCategory.rawValue,
-            expectedColumns: DatabaseTables.NotificationCategory.allCases.map(\.rawValue)
-        )
-    }
-
     @Test("WatchComplicationTable schema validation")
     func watchComplicationTableSchema() throws {
         try verifyTableSchema(

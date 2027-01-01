@@ -5,7 +5,11 @@ import PromiseKit
 public extension DatabaseQueue {
     // Following GRDB cocnurrency rules, we have just one database instance
     // https://swiftpackageindex.com/groue/grdb.swift/v6.29.3/documentation/grdb/concurrency#Concurrency-Rules
-    static var appDatabase: DatabaseQueue = {
+    static var appDatabase: DatabaseQueue = makeAppDatabase(path: databasePath())
+
+    /// Opens the app database at `path` with its schema, falling back to an in-memory database when
+    /// the file can't be opened, so the extensions don't crash.
+    internal static func makeAppDatabase(path: String) -> DatabaseQueue {
         var configuration = Configuration()
         configuration.busyMode = .timeout(3)
         configuration.observesSuspensionNotifications = true
@@ -13,7 +17,7 @@ public extension DatabaseQueue {
         let database: DatabaseQueue
         var isInMemoryFallback = false
         do {
-            database = try DatabaseQueue(path: databasePath(), configuration: configuration)
+            database = try DatabaseQueue(path: path, configuration: configuration)
             #if targetEnvironment(simulator)
             print("GRDB App database is stored at \(AppConstants.appGRDBFile.description)")
             #endif
@@ -33,7 +37,7 @@ public extension DatabaseQueue {
             setupSchema(database: database)
         }
         return database
-    }()
+    }
 
     private static func setupSchema(database: DatabaseQueue) {
         for table in DatabaseQueue.tables() {
@@ -63,6 +67,7 @@ public extension DatabaseQueue {
         [
             HAppEntityTable(),
             WatchConfigTable(),
+            WatchServerSettingsTable(),
             CarPlayConfigTable(),
             MacToolbarConfigTable(),
             AppIconShortcutConfigTable(),
@@ -83,7 +88,6 @@ public extension DatabaseQueue {
             WatchComplicationTable(),
             WatchComplicationConfigTable(),
             AppZoneTable(),
-            NotificationCategoryTable(),
             LocationHistoryTable(),
             LocationErrorTable(),
             RemindersSyncConfigTable(),
@@ -107,11 +111,14 @@ public extension DatabaseQueue {
          - appEntityRegistryListForDisplay and entityRegistry: both replaced by `displayEntityRegistry`,
            which is sourced from config/entity_registry/list_for_display. ("entityRegistry" was the
            former full-registry table; it has no enum case anymore, hence the string literal.)
+         - notificationCategory: notification categories were removed; actions now come from each
+           notification's payload.
          */
         let obsoleteTables = [
             GRDBDatabaseTable.clientEvent.rawValue,
             GRDBDatabaseTable.appEntityRegistryListForDisplay.rawValue,
             "entityRegistry",
+            GRDBDatabaseTable.notificationCategory.rawValue,
         ]
         // Check existence in a single read first: on a steady-state launch none of these tables
         // exist anymore, and this runs on the main thread as part of the first database access, so
@@ -174,12 +181,14 @@ public final class AppDatabaseSuspension {
     /// Database is suspended") and roll back its transaction.
     private var protectedAccessCount = 0
 
+    private let suspendsDatabase: Bool
     private let performExpiringActivity: (String, @escaping (Bool) -> Void) -> Void
     private let postNotification: (Notification.Name) -> Void
 
     /// The defaults are the real system behaviors; tests inject recorders into a dedicated instance
     /// so parallel suites can't interfere through shared state.
     init(
+        suspendsDatabase: Bool = !Current.isCatalyst,
         performExpiringActivity: @escaping (String, @escaping (Bool) -> Void) -> Void = { reason, block in
             ProcessInfo.processInfo.performExpiringActivity(withReason: reason, using: block)
         },
@@ -187,6 +196,7 @@ public final class AppDatabaseSuspension {
             NotificationCenter.default.post(name: name, object: nil)
         }
     ) {
+        self.suspendsDatabase = suspendsDatabase
         self.performExpiringActivity = performExpiringActivity
         self.postNotification = postNotification
     }
@@ -306,6 +316,7 @@ public final class AppDatabaseSuspension {
     /// last reads it back through `endProtectedAccess(suspend:)` and suspends then. Dropping it
     /// would leave the database resumed across a backgrounding, which is what 0xdead10cc needs.
     func suspendIfIdle() {
+        guard suspendsDatabase else { return }
         lock.lock()
         wantsSuspension = true
         let isIdle = protectedAccessCount == 0
@@ -315,6 +326,7 @@ public final class AppDatabaseSuspension {
     }
 
     func suspend() {
+        guard suspendsDatabase else { return }
         lock.lock()
         wantsSuspension = true
         lock.unlock()

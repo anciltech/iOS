@@ -26,11 +26,21 @@ struct WidgetEnergyView: View {
             // falls back to the message.
             if !entry.isConfigured || entry.loadFailed || entry.noConnection {
                 emptyView
-            } else if family == .systemSmall {
-                WidgetEnergySmallView(entry: entry)
             } else {
-                WidgetEnergyMediumView(entry: entry)
+                card.widgetReloadable(
+                    intent: WidgetEnergyRefreshAppIntent(),
+                    elsewhere: entry.widgetURL
+                )
             }
+        }
+    }
+
+    @ViewBuilder
+    private var card: some View {
+        if family == .systemSmall {
+            WidgetEnergySmallView(entry: entry)
+        } else {
+            WidgetEnergyMediumView(entry: entry)
         }
     }
 
@@ -49,7 +59,7 @@ struct WidgetEnergyView: View {
         return { label in
             AnyView(
                 Button(intent: WidgetEnergyRefreshAppIntent()) {
-                    label.invalidatableContent()
+                    label
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.Widgets.Energy.refreshTitle)

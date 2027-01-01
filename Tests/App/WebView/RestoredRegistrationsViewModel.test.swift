@@ -143,10 +143,34 @@ struct RestoredRegistrationsViewModelTests {
         }
     }
 
+    @Test func closingTheSheetDropsWhatItShowedAndEachLoginIsItsOwnPage() throws {
+        let server = Server.fake(identifier: "sheet")
+        let viewModel = RestoredRegistrationsViewModel(servers: [server], onFinished: {})
+        // A closed loopback port: the login page never reaches a real instance.
+        let authDetails = try OnboardingAuthDetails(baseURL: #require(URL(string: "http://127.0.0.1:9")))
+        let loginViewModel = OnboardingAuthLoginViewModel(authDetails: authDetails)
+        let login = RestoredRegistrationsViewModel.Login(
+            viewModel: loginViewModel,
+            server: server,
+            position: 1,
+            count: 1
+        )
+        #expect(login.id == ObjectIdentifier(loginViewModel))
+
+        viewModel.sheet = .login(login)
+        viewModel.isSheetPresented = true
+        #expect(viewModel.isSheetPresented)
+        #expect(viewModel.login?.id == login.id)
+
+        viewModel.isSheetPresented = false
+        #expect(viewModel.sheet == nil)
+        #expect(!viewModel.isSheetPresented)
+    }
+
     @Test func theLoginPageIsShownWhileSigningInAndTakenDownAfter() async throws {
         try await withRestoredDevice { servers in
             let server = addServer(named: "Home", to: servers)
-            let authDetails = try OnboardingAuthDetails(baseURL: URL(string: "http://homeassistant.local:8123")!)
+            let authDetails = try OnboardingAuthDetails(baseURL: URL(string: "http://homeassistant.invalid:8123")!)
             let login = OnboardingAuthLoginViewModel(authDetails: authDetails)
             var shownWhileSigningIn: RestoredRegistrationsViewModel.Login?
             var stateWhileSigningIn: RestoredRegistrationsViewModel.SetupState?
@@ -308,7 +332,7 @@ struct RestoredRegistrationsViewModelTests {
                 ownership: RegistrationOwnership(register: { _ in }),
                 signIn: { server, present in
                     let authDetails =
-                        try OnboardingAuthDetails(baseURL: URL(string: "http://homeassistant.local:8123")!)
+                        try OnboardingAuthDetails(baseURL: URL(string: "http://homeassistant.invalid:8123")!)
                     present(OnboardingAuthLoginViewModel(authDetails: authDetails))
                     if let login = viewModel.login {
                         logins.append("\(login.server.info.name) \(login.position)/\(login.count)")

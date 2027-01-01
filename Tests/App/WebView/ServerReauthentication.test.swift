@@ -82,7 +82,7 @@ struct ServerReauthenticationTests {
         }
 
         #expect(presented.count == 2)
-        #expect(presented.first??.authDetails.url.host == "homeassistant.local")
+        #expect(presented.first??.authDetails.url.host == "homeassistant.invalid")
         #expect(presented.last! == nil)
         #expect(server.info.token.accessToken == "new-access")
         #expect(server.info.token.refreshToken == "new-refresh")
@@ -153,6 +153,57 @@ struct ServerReauthenticationTests {
             }
         }
         #expect(presentations == 0)
+    }
+
+    @Test func aMissingClientCertificateIsExplainedWithTheServersName() {
+        let error = ServerReauthenticationError.clientCertificateRequired("Cabin")
+
+        #expect(error.errorDescription == L10n.RestoredRegistrations.Errors.clientCertificateRequired("Cabin"))
+        #expect(error.localizedDescription == error.errorDescription)
+    }
+
+    @Test func signingInWithoutChoosingAnAddressFailsForAServerWithoutOne() async {
+        let server = Server.fake(identifier: "no-address-default") {
+            $0.connection.set(address: nil, for: .external)
+        }
+        var presentations = 0
+
+        await #expect(throws: ServerConnectionError.self) {
+            try await ServerReauthentication.signIn(to: server) { _ in
+                presentations += 1
+            }
+        }
+        #expect(presentations == 0)
+    }
+
+    /// Signing in through the address in use stores the token and connects again with it.
+    @Test func signingInThroughTheAddressInUseReconnectsWithTheNewToken() async throws {
+        // A closed loopback port: the login page never reaches a real instance.
+        let server = Server.fake(identifier: "signed-in-and-reconnected") {
+            $0.connection.set(address: URL(string: "http://127.0.0.1:9"), for: .external)
+        }
+        var tokensFetched = 0
+        let connection = HAMockConnection(configuration: .init(
+            connectionInfo: { try? HAConnectionInfo(url: URL(string: "http://127.0.0.1:9")!) },
+            fetchAuthToken: { completion in
+                tokensFetched += 1
+                completion(.success("new-token"))
+            }
+        ))
+        connection.setState(.ready(version: "2026.10.0"), waitForQueue: false)
+        let api = HomeAssistantAPI(server: server)
+        api.connection = connection
+        Current.cachedApis[server.identifier] = api
+        defer { Current.cachedApis[server.identifier] = nil }
+
+        try await ServerReauthentication.signIn(to: server, reauthenticator: makeReauthenticator()) { login in
+            if let login {
+                completeLogin(on: login, code: "abc")
+            }
+        }
+
+        #expect(server.info.token.accessToken == "new-access")
+        #expect(tokensFetched == 1)
     }
 
     /// A connection already up stays signed in as before, which can be another user, so signing in again connects

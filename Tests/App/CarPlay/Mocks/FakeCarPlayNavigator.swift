@@ -6,43 +6,83 @@ import CarPlay
 final class FakeCarPlayNavigator: CarPlayNavigationPresenting {
     var presentedTemplate: CPTemplate?
     /// The stack as CarPlay would hold it: root first, grown by pushes and shrunk by pops.
-    private(set) var templates: [CPTemplate] = []
+    var templates: [CPTemplate] {
+        templatesReadCount += 1
+        return stack
+    }
+
+    private(set) var templatesReadCount = 0
+    private var stack: [CPTemplate] = []
     /// Every push ever made, in order, whether or not it has since been popped.
     private(set) var pushedTemplates: [CPTemplate] = []
     private(set) var presentedTemplates: [CPTemplate] = []
     private(set) var popCount = 0
     private(set) var popToRootCount = 0
     private(set) var dismissCount = 0
-    /// Errors handed to push and dismiss completions, to exercise a transition CarPlay rejects.
+    /// Errors handed to transition completions, to exercise a transition CarPlay rejects.
     var pushError: Error?
     var dismissError: Error?
+    var presentError: Error?
+    var popToRootError: Error?
+    /// Holds push completions back, as a head unit still animating a push would, until
+    /// `finishPendingPushes()` runs them.
+    var defersPushCompletion = false
+    private var pendingPushCompletions: [() -> Void] = []
 
     func pushTemplate(_ templateToPush: CPTemplate, animated: Bool, completion: ((Bool, Error?) -> Void)?) {
         pushedTemplates.append(templateToPush)
-        if pushError == nil {
-            templates.append(templateToPush)
+        let pushError = pushError
+        let finish = { [weak self] in
+            if pushError == nil {
+                self?.stack.append(templateToPush)
+            }
+            completion?(pushError == nil, pushError)
         }
-        completion?(pushError == nil, pushError)
+        if defersPushCompletion {
+            pendingPushCompletions.append(finish)
+        } else {
+            finish()
+        }
+    }
+
+    /// Goes to another tab, whose stack this is.
+    ///
+    /// - Returns: the stack of the tab it leaves.
+    @discardableResult
+    func replaceStack(with templates: [CPTemplate]) -> [CPTemplate] {
+        let previous = stack
+        stack = templates
+        return previous
+    }
+
+    func finishPendingPushes() {
+        let completions = pendingPushCompletions
+        pendingPushCompletions.removeAll()
+        completions.forEach { $0() }
     }
 
     func popTemplate(animated: Bool, completion: ((Bool, Error?) -> Void)?) {
         popCount += 1
-        if !templates.isEmpty {
-            templates.removeLast()
+        if !stack.isEmpty {
+            stack.removeLast()
         }
         completion?(true, nil)
     }
 
     func popToRootTemplate(animated: Bool, completion: ((Bool, Error?) -> Void)?) {
         popToRootCount += 1
-        templates = Array(templates.prefix(1))
-        completion?(true, nil)
+        if popToRootError == nil {
+            stack = Array(stack.prefix(1))
+        }
+        completion?(popToRootError == nil, popToRootError)
     }
 
     func presentTemplate(_ templateToPresent: CPTemplate, animated: Bool, completion: ((Bool, Error?) -> Void)?) {
         presentedTemplates.append(templateToPresent)
-        presentedTemplate = templateToPresent
-        completion?(true, nil)
+        if presentError == nil {
+            presentedTemplate = templateToPresent
+        }
+        completion?(presentError == nil, presentError)
     }
 
     func dismissTemplate(animated: Bool, completion: ((Bool, Error?) -> Void)?) {

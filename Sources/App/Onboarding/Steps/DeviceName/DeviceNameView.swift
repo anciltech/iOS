@@ -6,6 +6,7 @@ import SwiftUI
 /// the cancel button ends the auth flow, and name conflicts surface inline via the request's `errorMessage`.
 struct DeviceNameView: View {
     @ObservedObject var request: OnboardingDeviceNameRequest
+    var useSimulatorName = Current.isDebug
     @State private var deviceName: String = ""
 
     var body: some View {
@@ -18,6 +19,8 @@ struct DeviceNameView: View {
             content: {
                 VStack(spacing: DesignSystem.Spaces.one) {
                     HATextField(placeholder: L10n.DeviceName.Textfield.placeholder, text: $deviceName)
+                        .submitLabel(.done)
+                        .onSubmit(save)
                         .disabled(request.isSaving)
                     if let errorMessage = request.errorMessage {
                         Text(errorMessage)
@@ -34,12 +37,10 @@ struct DeviceNameView: View {
                 .frame(maxWidth: DesignSystem.List.rowMaxWidth)
             },
             primaryActionTitle: L10n.DeviceName.PrimaryButton.title,
-            primaryAction: {
-                request.save(deviceName)
-            },
+            primaryAction: save,
             primaryActionIdentifier: AccessibilityIdentifier.onboardingDeviceNameSave.rawValue
         )
-        .disableOnboardingPrimaryAction(deviceName.count < 3 || request.isSaving)
+        .disableOnboardingPrimaryAction(!canSave)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -50,15 +51,24 @@ struct DeviceNameView: View {
             }
         }
         .onAppear {
-            #if DEBUG
-            deviceName = "Simulator \(UUID().uuidString.prefix(4))"
-            #else
-            deviceName = UIDevice.current.name
-            #endif
+            if useSimulatorName {
+                deviceName = "Simulator \(UUID().uuidString.prefix(4))"
+            } else {
+                deviceName = Current.device.deviceName()
+            }
         }
         .onDisappear {
             request.cancel()
         }
+    }
+
+    private var canSave: Bool {
+        deviceName.count >= 3 && !request.isSaving
+    }
+
+    private func save() {
+        guard canSave else { return }
+        request.save(deviceName)
     }
 
     #if DEBUG

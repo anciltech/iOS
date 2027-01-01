@@ -8,18 +8,10 @@ struct WidgetRefreshButton: View {
     let kind: WidgetsKind
     let date: Date
 
-    private var refreshIntent: WidgetRefreshAppIntent {
-        let intent = WidgetRefreshAppIntent()
-        intent.widgetKind = kind.rawValue
-        return intent
-    }
-
     var body: some View {
-        Button(intent: refreshIntent) {
+        WidgetReloadButton(intent: WidgetRefreshAppIntent(kind: kind)) {
             WidgetRefreshLabel(date: date)
-                .invalidatableContent()
         }
-        .buttonStyle(.plain)
         // The visible text is a timestamp, so name the action explicitly and leave the time as the
         // value — otherwise VoiceOver announces a bare time with no hint of what tapping does.
         .accessibilityLabel(Text(L10n.Widgets.refreshTitle))

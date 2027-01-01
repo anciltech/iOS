@@ -181,19 +181,33 @@ final class HandlerStartOrUpdateLiveActivityTests: XCTestCase {
         XCTAssertNil(state.chronometerStart)
     }
 
-    func testContentState_whenRelativeNegative_isBoundedCountUp() {
-        // Negative relative `when` = bounded count-up: anchor at now, end |when| seconds later.
+    func testContentState_whenRelativeNegative_countsUpFromThePast() {
         let payload: [String: Any] = ["when": NSNumber(value: -1200), "when_relative": true]
         let before = Date()
         let state = HandlerStartOrUpdateLiveActivity.contentState(from: payload)
         let after = Date()
 
-        guard let start = state.chronometerStart, let end = state.countdownEnd else {
-            return XCTFail("bounded count-up should set both chronometerStart and countdownEnd")
+        guard let countdownEnd = state.countdownEnd else {
+            return XCTFail("countdownEnd should not be nil")
         }
-        XCTAssertGreaterThanOrEqual(start.timeIntervalSince1970, before.timeIntervalSince1970 - 0.1)
-        XCTAssertLessThanOrEqual(start.timeIntervalSince1970, after.timeIntervalSince1970 + 0.1)
-        XCTAssertEqual(end.timeIntervalSince(start), 1200, accuracy: 0.001)
+        XCTAssertNil(state.chronometerStart)
+        XCTAssertGreaterThanOrEqual(countdownEnd.timeIntervalSince(before), -1200 - 0.1)
+        XCTAssertLessThanOrEqual(countdownEnd.timeIntervalSince(after), -1200 + 0.1)
+    }
+
+    func testContentState_timerStart_isReadAsUnixTimestamp() {
+        let payload: [String: Any] = [
+            "when": NSNumber(value: 1_796_408_400),
+            "timer_start": NSNumber(value: 1_796_407_200),
+        ]
+        let state = HandlerStartOrUpdateLiveActivity.contentState(from: payload)
+        XCTAssertEqual(state.timerStart, Date(timeIntervalSince1970: 1_796_407_200))
+        XCTAssertNil(state.chronometerStart)
+    }
+
+    func testContentState_timerStartMissingOrNotANumber_isNil() {
+        XCTAssertNil(HandlerStartOrUpdateLiveActivity.contentState(from: ["when": NSNumber(value: 300)]).timerStart)
+        XCTAssertNil(HandlerStartOrUpdateLiveActivity.contentState(from: ["timer_start": "soon"]).timerStart)
     }
 
     func testContentState_whenAbsolutePast_hasNoChronometerStart() {
@@ -590,91 +604,6 @@ final class LiveActivityRegistryTokenTargetingTests: XCTestCase {
     }
 }
 
-// MARK: - LiveActivityRegistry bounded count-up anchor
-
-@available(iOS 17.2, *)
-final class LiveActivityRegistryChronometerAnchorTests: XCTestCase {
-    private func countUpState(
-        message: String = "m",
-        start: Date,
-        duration: TimeInterval
-    ) -> HALiveActivityAttributes.ContentState {
-        HALiveActivityAttributes.ContentState(
-            message: message,
-            chronometer: true,
-            countdownEnd: start.addingTimeInterval(duration),
-            chronometerStart: start
-        )
-    }
-
-    /// An update re-sending the same negative `when` re-stamps the anchor at its own receipt
-    /// time; carrying the previous anchor forward keeps the elapsed timer from resetting.
-    func testCarryForward_sameDuration_keepsPreviousAnchor() {
-        let previousStart = Date(timeIntervalSince1970: 1_700_000_000)
-        let previous = countUpState(start: previousStart, duration: 1200)
-        let new = countUpState(message: "updated", start: previousStart.addingTimeInterval(300), duration: 1200)
-
-        let carried = LiveActivityRegistry.carryForwardChronometerAnchor(previous: previous, new: new)
-
-        XCTAssertEqual(carried.chronometerStart, previous.chronometerStart)
-        XCTAssertEqual(carried.countdownEnd, previous.countdownEnd)
-        XCTAssertEqual(carried.message, "updated")
-    }
-
-    /// Sub-second parse jitter between the two stampings must not defeat the carry-forward.
-    func testCarryForward_subSecondJitter_keepsPreviousAnchor() {
-        let previousStart = Date(timeIntervalSince1970: 1_700_000_000)
-        let previous = countUpState(start: previousStart, duration: 1200)
-        let new = countUpState(start: previousStart.addingTimeInterval(300), duration: 1200.4)
-
-        let carried = LiveActivityRegistry.carryForwardChronometerAnchor(previous: previous, new: new)
-
-        XCTAssertEqual(carried.chronometerStart, previous.chronometerStart)
-    }
-
-    /// A different duration is a new timer — the update's own anchor applies.
-    func testCarryForward_differentDuration_reanchors() {
-        let previousStart = Date(timeIntervalSince1970: 1_700_000_000)
-        let previous = countUpState(start: previousStart, duration: 1200)
-        let new = countUpState(start: previousStart.addingTimeInterval(300), duration: 600)
-
-        let carried = LiveActivityRegistry.carryForwardChronometerAnchor(previous: previous, new: new)
-
-        XCTAssertEqual(carried.chronometerStart, new.chronometerStart)
-        XCTAssertEqual(carried.countdownEnd, new.countdownEnd)
-    }
-
-    /// A previous state without an anchor (countdown or unbounded count-up) has nothing to carry.
-    func testCarryForward_previousNotBounded_usesNewState() {
-        let previous = HALiveActivityAttributes.ContentState(
-            message: "m",
-            chronometer: true,
-            countdownEnd: Date(timeIntervalSince1970: 1_700_000_000)
-        )
-        let newStart = Date(timeIntervalSince1970: 1_700_000_500)
-        let new = countUpState(start: newStart, duration: 1200)
-
-        let carried = LiveActivityRegistry.carryForwardChronometerAnchor(previous: previous, new: new)
-
-        XCTAssertEqual(carried.chronometerStart, newStart)
-    }
-
-    /// An update that isn't a bounded count-up (e.g. switches to a countdown) passes through as-is.
-    func testCarryForward_newNotBounded_usesNewState() {
-        let previous = countUpState(start: Date(timeIntervalSince1970: 1_700_000_000), duration: 1200)
-        let new = HALiveActivityAttributes.ContentState(
-            message: "m",
-            chronometer: true,
-            countdownEnd: Date(timeIntervalSince1970: 1_700_005_000)
-        )
-
-        let carried = LiveActivityRegistry.carryForwardChronometerAnchor(previous: previous, new: new)
-
-        XCTAssertNil(carried.chronometerStart)
-        XCTAssertEqual(carried.countdownEnd, new.countdownEnd)
-    }
-}
-
 // MARK: - LiveActivityRegistry.Update
 
 @available(iOS 17.2, *)
@@ -739,23 +668,6 @@ final class LiveActivityRegistryUpdateTests: XCTestCase {
         XCTAssertGreaterThan(content.staleDate ?? .distantPast, Date())
     }
 
-    func testContent_carriesForwardChronometerAnchor() {
-        let start = Date(timeIntervalSince1970: 1_700_000_000)
-        var previous = state()
-        previous.chronometer = true
-        previous.chronometerStart = start
-        previous.countdownEnd = start.addingTimeInterval(1200)
-        var new = state(message: "updated")
-        new.chronometer = true
-        new.chronometerStart = start.addingTimeInterval(300)
-        new.countdownEnd = start.addingTimeInterval(1500)
-        let update = LiveActivityRegistry.Update(state: new, relevanceScore: nil, serverWebhookId: nil)
-        let content = update.content(after: ActivityContent(state: previous, staleDate: nil), attributes: attributes)
-        XCTAssertEqual(content.state.chronometerStart, start)
-        XCTAssertEqual(content.state.countdownEnd, previous.countdownEnd)
-        XCTAssertEqual(content.state.message, "updated")
-    }
-
     func testInheriting_noScore_takesPreviousScore() {
         let previous = LiveActivityRegistry.Update(state: state(), relevanceScore: 0.9, serverWebhookId: nil)
         let update = LiveActivityRegistry.Update(
@@ -817,7 +729,7 @@ final class LiveActivityRegistryTokenReachabilityTests: XCTestCase {
     private func serverWithoutResolvableURL() -> Server {
         Server.fake(identifier: "unreachable") { info in
             info.connection.set(address: nil, for: .external)
-            info.connection.set(address: URL(string: "http://homeassistant.local:8123")!, for: .internal)
+            info.connection.set(address: URL(string: "http://homeassistant.invalid:8123")!, for: .internal)
             info.connection.connectionAccessSecurityLevel = .mostSecure
         }
     }
@@ -840,7 +752,7 @@ final class LiveActivityRegistryTokenReachabilityTests: XCTestCase {
     func testServersWithResolvableWebhookURL_keepsServerWithCloudhookOnly() async {
         let server = Server.fake(identifier: "cloudhook") { info in
             info.connection.set(address: nil, for: .external)
-            info.connection.set(address: URL(string: "http://homeassistant.local:8123")!, for: .internal)
+            info.connection.set(address: URL(string: "http://homeassistant.invalid:8123")!, for: .internal)
             info.connection.connectionAccessSecurityLevel = .mostSecure
             info.connection.cloudhookURL = URL(string: "https://hooks.nabu.casa/abc")!
         }

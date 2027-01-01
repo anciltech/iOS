@@ -27,6 +27,24 @@ final class LaunchMessagesStateTests: XCTestCase {
         XCTAssertTrue(sut.pending.isEmpty)
     }
 
+    /// Dismissing one message's sheet brings up the next one queued, in order.
+    func testQueuedMessagesArePresentedOneAfterAnother() {
+        let sut = LaunchMessagesState()
+        sut.pending = [.whatsNew(Self.release(id: "first")), .whatsNew(Self.release(id: "second"))]
+
+        sut.showNext()
+        XCTAssertEqual(sut.presented?.id, LaunchMessagesState.Message.whatsNew(Self.release(id: "first")).id)
+
+        // Nothing replaces a message that is still on screen.
+        sut.showNext()
+        XCTAssertEqual(sut.presented?.id, LaunchMessagesState.Message.whatsNew(Self.release(id: "first")).id)
+
+        sut.presented = nil
+        sut.showNext()
+        XCTAssertEqual(sut.presented?.id, LaunchMessagesState.Message.whatsNew(Self.release(id: "second")).id)
+        XCTAssertTrue(sut.pending.isEmpty)
+    }
+
     func testRegistrationsOfAnotherDeviceComeFirst() {
         withRegistrationIdentifier(from: "other-device") { servers in
             let server = servers.addFake()
@@ -79,6 +97,22 @@ final class LaunchMessagesStateTests: XCTestCase {
         }
     }
 
+    func testOnlyComingBackAsksAgain() {
+        withRegistrationIdentifier(from: "other-device") { servers in
+            servers.addFake()
+            let sut = LaunchMessagesState()
+
+            withLaunchMessagesEvaluated {
+                sut.sceneChanged(to: .inactive)
+                sut.sceneChanged(to: .background)
+                XCTAssertNil(sut.presented)
+
+                sut.sceneChanged(to: .active)
+                XCTAssertEqual(sut.presented?.id, "restoredRegistrations")
+            }
+        }
+    }
+
     func testComingBackDoesNotCoverAnotherMessageOrJumpTheQueue() {
         withRegistrationIdentifier(from: "other-device") { servers in
             servers.addFake()
@@ -122,11 +156,34 @@ final class LaunchMessagesStateTests: XCTestCase {
         }
     }
 
-    private func withLaunchMessagesEvaluated(_ body: () -> Void) {
+    func testTheWatchIsAskedAboutOnceItSaysHowItIsSignedIn() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "LaunchMessagesStateTests"))
+        defer { defaults.removePersistentDomain(forName: "LaunchMessagesStateTests") }
+        let store = AppleWatchSignInStore(defaults: defaults, isWatchAppInstalled: { true })
+        try withRegistrationIdentifier(from: "this-device") { servers in
+            let server = servers.addFake()
+            let sut = LaunchMessagesState()
+            try withLaunchMessagesEvaluated {
+                sut.askAboutWatchSignIn(store: store)
+                XCTAssertNil(sut.presented)
+
+                store.update(from: [WatchContext.signIn.rawValue: [server.identifier.rawValue: "iphone"]])
+                sut.askAboutWatchSignIn(store: store)
+                XCTAssertEqual(sut.presented?.id, "watchSignInAnnouncement")
+
+                store.markAnnouncementShown()
+                sut.presented = nil
+                sut.askAboutWatchSignIn(store: store)
+                XCTAssertNil(sut.presented)
+            }
+        }
+    }
+
+    private func withLaunchMessagesEvaluated(_ body: () throws -> Void) rethrows {
         let previous = LaunchMessagesState.didEvaluate
         defer { LaunchMessagesState.didEvaluate = previous }
         LaunchMessagesState.didEvaluate = true
-        body()
+        try body()
     }
 
     private func withRegistrationIdentifier(

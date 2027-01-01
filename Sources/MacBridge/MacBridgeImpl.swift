@@ -62,6 +62,14 @@ import SystemConfiguration
         NSApplication.didChangeScreenParametersNotification
     }
 
+    var hasVisibleWindow: Bool {
+        NSApplication.shared.normalAppWindows.contains { $0.occlusionState.contains(.visible) }
+    }
+
+    var windowVisibilityDidChangeNotification: Notification.Name {
+        NSWindow.didChangeOcclusionStateNotification
+    }
+
     var frontmostApplication: MacBridgeRunningApplication? {
         NSWorkspace.shared.frontmostApplication
     }
@@ -88,7 +96,9 @@ import SystemConfiguration
                     case .prohibited: return .prohibited
                     }
                 }())
-                NSApplication.shared.activate(ignoringOtherApps: true)
+                if !MacBridgeUpdateRelauncher.shared.isKeepingAppInBackground {
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
             }
         }
     }
@@ -99,6 +109,21 @@ import SystemConfiguration
 
     func setReopenHandler(_ handler: @escaping () -> Bool) {
         MacBridgeAppDelegateHandler.reopenHandler = handler
+    }
+
+    func startUpdateRelauncher() -> Bool {
+        MacBridgeUpdateRelauncher.shared.start()
+    }
+
+    func addLocalKeyDownMonitor(_ handler: @escaping () -> Void) -> AnyObject? {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            handler()
+            return event
+        } as AnyObject?
+    }
+
+    func removeEventMonitor(_ monitor: AnyObject) {
+        NSEvent.removeMonitor(monitor)
     }
 
     func configureStatusItem(using configuration: MacBridgeStatusItemConfiguration) {

@@ -11,6 +11,9 @@ struct HomeAssistantView: View, WebFrontendView {
     @StateObject private var launchMessages = LaunchMessagesState()
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var nativeTabBar = NativeTabBarState.shared
+    @State private var hidesMacTitleBar = Current.isCatalyst
+        && Current.kioskSettings.enabled
+        && Current.kioskSettings.removeHeaderAndSidebar
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Owned by `ConditionalContainerView`, which presents the picker the stand-by view zooms into.
@@ -20,33 +23,29 @@ struct HomeAssistantView: View, WebFrontendView {
         self.init(server: server, initialPath: nil, onWebViewController: onWebViewController)
     }
 
+    /// - Parameter onNativeFrontend: called with the app's own pages when they stand where the web
+    ///   frontend would, which is while the App Labs native home is on. No web view is made then.
     init(
         server: Server,
         initialPath: String?,
         appCoordinator: AppCoordinator? = nil,
-        onWebViewController: @escaping (WebViewController) -> Void
+        onWebViewController: @escaping (WebViewController) -> Void,
+        onNativeFrontend: ((NativeHomeFrontend) -> Void)? = nil
     ) {
         _viewModel = StateObject(
             wrappedValue: HomeAssistantViewModel(
                 server: server,
                 initialPath: initialPath,
                 appCoordinator: appCoordinator,
-                onWebViewController: onWebViewController
+                onWebViewController: onWebViewController,
+                onNativeFrontend: onNativeFrontend
             )
         )
     }
 
     /// The themed status-bar strip keeps the last frontend-provided colour until WebKit sends a new update.
     private var themedStatusBar: some View {
-        GeometryReader { proxy in
-            if let color = viewModel.overlayState.statusBarColor, showsThemedStatusBar {
-                Color(uiColor: color)
-                    .frame(height: proxy.safeAreaInsets.top)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .ignoresSafeArea(edges: .top)
-            }
-        }
-        .allowsHitTesting(false)
+        ThemedStatusBarView(color: showsThemedStatusBar ? viewModel.overlayState.statusBarColor : nil)
     }
 
     var body: some View {
@@ -57,19 +56,29 @@ struct HomeAssistantView: View, WebFrontendView {
                     webViewController: viewModel.webViewController,
                     frontendOpacity: viewModel.webViewContentOpacity,
                     frontendIgnoredSafeAreaEdges: viewModel.webViewIgnoredSafeAreaEdges,
-                    onNeedsWebViewController: viewModel.ensureWebViewController
+                    onNeedsWebViewController: { [weak viewModel] in viewModel?.ensureWebViewController() }
                 )
             }
             // The frontend chrome keeps one structural identity whichever App Labs layout is on, so its
             // appear/disappear fades never race each other when a layout is toggled.
             frontendContent
         }
+        .background(WindowReader { [weak viewModel] window in
+            viewModel?.nativeFrontend?.window = window
+        })
+        .background(HingeReader())
         .onChange(of: nativeTabBar.isEnabled) { _ in
             // The frontend reads the `hasSidebar` external config once per page load, so a fresh web
             // view is what applies the new value. Reloading in place keeps the fade/loader state
             // consistent, unlike swapping the frontend's structural identity.
             viewModel.resetWebFrontend()
         }
+        .onReceive(
+            Current.kiosk.settingsPublisher
+                .map { Current.isCatalyst && $0.enabled && $0.removeHeaderAndSidebar }
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+        ) { hidesMacTitleBar = $0 }
     }
 
     /// With the tab bar on, the web view is hosted by the selected tab instead of `frontendContent`.
@@ -80,7 +89,7 @@ struct HomeAssistantView: View, WebFrontendView {
     /// The strip belongs to the frontend: over a native tab it would cover the bar items that share the
     /// status bar's row on wide screens.
     private var showsThemedStatusBar: Bool {
-        !isNativeTabBarActive || viewModel.tabBar.showsFrontend
+        !viewModel.isNativeHome && (!isNativeTabBarActive || viewModel.tabBar.showsFrontend)
     }
 
     private var frontendContent: some View {
@@ -128,11 +137,7 @@ struct HomeAssistantView: View, WebFrontendView {
                 launchMessages.evaluateIfNeeded()
             }
         }
-        .onChange(of: scenePhase) { phase in
-            if phase == .active {
-                launchMessages.askAboutRestoredRegistrationsAgain()
-            }
-        }
+        .onChange(of: scenePhase, perform: launchMessages.sceneChanged(to:))
         .onChange(of: reduceMotion) { reduceMotion in
             viewModel.updateReduceMotion(reduceMotion)
         }
@@ -144,6 +149,12 @@ struct HomeAssistantView: View, WebFrontendView {
             switch message {
             case let .restoredRegistrations(servers):
                 RestoredRegistrationsView(viewModel: launchMessages.restoredRegistrationsViewModel(for: servers))
+            case let .watchSignIn(offer):
+                AppleWatchSignInView(offer: offer)
+                    .onAppear { AppleWatchSignInStore.shared.pendingOffer = nil }
+            case .watchSignInAnnouncement:
+                AppleWatchSignInAnnouncementView()
+                    .onAppear { AppleWatchSignInStore.shared.markAnnouncementShown() }
             case let .whatsNew(release):
                 WhatsNewView(release: release) { WhatsNewEngine().markSeen(release) }
             case let .testFlight(message):
@@ -155,17 +166,9 @@ struct HomeAssistantView: View, WebFrontendView {
     }
 
     private var homeAssistant: some View {
-        FrontendView(
-            server: viewModel.server,
-            initialPath: viewModel.initialPath,
-            onWebViewController: viewModel.handleWebViewController,
-            onWebViewLoaded: viewModel.handleWebViewLoaded,
-            resetFrontendAction: viewModel.resetWebFrontend,
-            reconnectManager: viewModel.reconnectManager,
-            overlayState: viewModel.overlayState
-        )
-        .id(viewModel.webViewResetID)
-        .ignoresSafeArea(edges: viewModel.webViewIgnoredSafeAreaEdges)
+        viewModel.makeFrontendView()
+            .id(viewModel.webViewResetID)
+            .ignoresSafeArea(edges: viewModel.webViewIgnoredSafeAreaEdges)
     }
 
     @ViewBuilder
@@ -175,8 +178,6 @@ struct HomeAssistantView: View, WebFrontendView {
                 progress: viewModel.pullToRefreshProgress,
                 isRefreshing: viewModel.isPullToRefreshActive
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .padding(.top, DesignSystem.Spaces.two)
             .allowsHitTesting(false)
             .transition(.opacity)
         }
@@ -186,7 +187,7 @@ struct HomeAssistantView: View, WebFrontendView {
 
     @ViewBuilder
     private var macTitleBar: some View {
-        if Current.isCatalyst {
+        if Current.isCatalyst, !hidesMacTitleBar {
             MacWebViewTitleBar(
                 server: viewModel.server,
                 webViewController: viewModel.webViewController
@@ -225,6 +226,8 @@ struct HomeAssistantView: View, WebFrontendView {
             .transition(.opacity)
             .opacity(viewModel.standByOpacity)
             .allowsHitTesting(viewModel.standByOpacity > 0)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(AccessibilityIdentifier.frontendStandBy.rawValue)
         }
     }
 }

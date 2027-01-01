@@ -15,6 +15,10 @@ struct KioskScreensaverView: View {
             PixelShiftContainer(enabled: settings.pixelShiftEnabled && settings.mode == .clock) {
                 content
             }
+
+            if Current.isCatalyst {
+                MacInputWakeOverlay(onWake: onWake)
+            }
         }
         // The whole screensaver is edge to edge so the clock centers on the display, not on the
         // safe area a camera or vertical bar (iPhone Duo) leaves.
@@ -49,7 +53,7 @@ struct KioskScreensaverView: View {
 
     private func clockContent(for date: Date) -> some View {
         VStack(spacing: clockPointSize * 0.1) {
-            Text(date.formatted(date: .omitted, time: settings.showSeconds ? .standard : .shortened))
+            Text(Self.timeText(for: date, showSeconds: settings.showSeconds))
                 .font(.system(
                     size: clockPointSize,
                     weight: Self.fontWeight(for: settings.clockFontWeight),
@@ -83,6 +87,22 @@ struct KioskScreensaverView: View {
         let clamped = min(max(settings.dateFontSize, 0), 1)
         let ratio = 0.1 + (0.34 - 0.1) * clamped
         return clockPointSize * CGFloat(ratio)
+    }
+
+    static func timeText(
+        for date: Date,
+        showSeconds: Bool,
+        locale: Locale = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String {
+        let is24Hour = [.zeroToTwentyThree, .oneToTwentyFour].contains(locale.hourCycle)
+        var style = Date.FormatStyle(locale: locale, timeZone: timeZone)
+            .hour(is24Hour ? .twoDigits(amPM: .abbreviated) : .defaultDigits(amPM: .abbreviated))
+            .minute(.twoDigits)
+        if showSeconds {
+            style = style.second(.twoDigits)
+        }
+        return date.formatted(style)
     }
 
     static func fontWeight(for value: Double) -> Font.Weight {
@@ -148,7 +168,7 @@ final class KioskScreensaverController: ObservableObject {
         didSet {
             guard oldValue != isActive else { return }
             // Mirror visibility into the shared kiosk manager so the kiosk screensaver sensor can report it.
-            kiosk.setScreensaverVisible(isActive)
+            kiosk.setScreensaverVisible(isActive, source: ObjectIdentifier(self))
         }
     }
 
@@ -159,16 +179,32 @@ final class KioskScreensaverController: ObservableObject {
     }
 
     private let kiosk: KioskModeManager
+    private let observeAggregateCameraOverlayWhenUnscoped: Bool
+    private var cameraOverlaySource: ObjectIdentifier?
+    private var cameraOverlayCancellable: AnyCancellable?
     private var isEnabled = false
     private var isCameraOverlayVisible = false
     private var brightnessBeforeDimming: CGFloat?
     private var idleTimer: Timer?
+    /// Runs while the screen is dimmed, to catch a dim request iOS did not carry out.
+    private var dimCheckTimer: Timer?
+    private let dimCheckInterval: TimeInterval
     private var cancellables = Set<AnyCancellable>()
     private var isMotionObserving = false
     private var isMotionDetected = false
 
-    init(kiosk: KioskModeManager = Current.kiosk) {
+    /// How far the screen may be from the dim level before it is dimmed again.
+    private static let dimLevelTolerance: CGFloat = 0.01
+
+    init(
+        kiosk: KioskModeManager = Current.kiosk,
+        dimCheckInterval: TimeInterval = 5,
+        cameraOverlaySource: ObjectIdentifier? = nil,
+        observeAggregateCameraOverlayWhenUnscoped: Bool = true
+    ) {
         self.kiosk = kiosk
+        self.dimCheckInterval = dimCheckInterval
+        self.observeAggregateCameraOverlayWhenUnscoped = observeAggregateCameraOverlayWhenUnscoped
 
         kiosk.settingsPublisher
             .receive(on: DispatchQueue.main)
@@ -187,14 +223,18 @@ final class KioskScreensaverController: ObservableObject {
                 self?.restoreBrightness()
             }
             .store(in: &cancellables)
-
-        kiosk.cameraOverlayVisiblePublisher
-            .removeDuplicates()
+        // iOS does not always apply a brightness an app asks for, and can put the screen back on its own;
+        // either would leave the screensaver black at full brightness.
+        NotificationCenter.default.publisher(for: UIScreen.brightnessDidChangeNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] visible in
-                self?.cameraOverlayVisibilityChanged(visible)
-            }
+            .sink { [weak self] _ in self?.dimAgainIfScreenDidNotFollow() }
             .store(in: &cancellables)
+        // Synchronous, so that it is handled before the brightness changes.
+        kiosk.screenBrightnessCommandPublisher
+            .sink { [weak self] level in self?.keepBrightnessSetOnPurpose(level) }
+            .store(in: &cancellables)
+
+        setCameraOverlaySource(cameraOverlaySource)
 
         kiosk.screensaverCommandPublisher
             .receive(on: DispatchQueue.main)
@@ -207,12 +247,39 @@ final class KioskScreensaverController: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// Scopes camera overlay observation to a single window's presenter on multi-window platforms, or
+    /// falls back to the aggregate publisher when `source` is `nil` and aggregate observation is enabled.
+    func setCameraOverlaySource(_ source: ObjectIdentifier?) {
+        if cameraOverlayCancellable != nil, cameraOverlaySource == source {
+            return
+        }
+        cameraOverlaySource = source
+        cameraOverlayCancellable?.cancel()
+        cameraOverlayCancellable = nil
+
+        let publisher: AnyPublisher<Bool, Never>?
+        if let source {
+            publisher = kiosk.cameraOverlayVisiblePublisher(for: source)
+        } else if observeAggregateCameraOverlayWhenUnscoped {
+            publisher = kiosk.cameraOverlayVisiblePublisher
+        } else {
+            publisher = nil
+        }
+
+        cameraOverlayCancellable = publisher?
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in
+                self?.cameraOverlayVisibilityChanged(visible)
+            }
+    }
+
     deinit {
         idleTimer?.invalidate()
         restoreBrightness()
         Current.motionDetection.unregister(observer: self)
         // The screensaver is no longer on screen once this controller goes away (e.g. kiosk mode disabled).
-        kiosk.setScreensaverVisible(false)
+        kiosk.setScreensaverVisible(false, source: ObjectIdentifier(self))
     }
 
     func recordActivity() {
@@ -311,7 +378,53 @@ final class KioskScreensaverController: ObservableObject {
             brightnessBeforeDimming = Current.screenBrightness()
         }
 
-        Current.setScreenBrightness(CGFloat(min(max(screensaver.dimLevel, 0), 1)))
+        Current.setScreenBrightness(dimLevel)
+        startDimCheck()
+        #endif
+    }
+
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+    private var dimLevel: CGFloat {
+        CGFloat(min(max(screensaver.dimLevel, 0), 1))
+    }
+
+    private func startDimCheck() {
+        guard dimCheckTimer == nil else { return }
+        dimCheckTimer = Timer.scheduledTimer(withTimeInterval: dimCheckInterval, repeats: true) { [weak self] _ in
+            self?.dimAgainIfScreenDidNotFollow()
+        }
+    }
+
+    private func stopDimCheck() {
+        dimCheckTimer?.invalidate()
+        dimCheckTimer = nil
+    }
+    #endif
+
+    /// While the screensaver has the screen dimmed, dims it again if it is back at the brightness it had
+    /// before dimming: iOS either never applied the dim level or put the screen back. Any other brightness
+    /// was set on purpose and is left alone; one set with `KioskModeManager.setScreenBrightness(_:)` ends
+    /// the check. A change the user makes in Control Center makes the app inactive, which restores the
+    /// brightness and ends dimming first.
+    private func dimAgainIfScreenDidNotFollow() {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        guard dimCheckTimer != nil, let brightnessBeforeDimming, shouldDimBrightness else { return }
+        let current = Current.screenBrightness()
+        guard abs(current - dimLevel) > Self.dimLevelTolerance,
+              abs(current - brightnessBeforeDimming) <= Self.dimLevelTolerance else { return }
+        Current.Log.info("Kiosk: screen brightness is back at \(current), not the dim level \(dimLevel), dimming again")
+        Current.setScreenBrightness(dimLevel)
+        #endif
+    }
+
+    /// A brightness set on purpose while the screen is dimmed, such as with `kiosk_set_brightness`, is kept,
+    /// also when it is the brightness from before dimming: it is what dismissing the screensaver restores,
+    /// and the screen is not dimmed again until the screensaver next dims it.
+    private func keepBrightnessSetOnPurpose(_ level: CGFloat) {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        guard brightnessBeforeDimming != nil else { return }
+        brightnessBeforeDimming = level
+        stopDimCheck()
         #endif
     }
 
@@ -329,6 +442,7 @@ final class KioskScreensaverController: ObservableObject {
 
     private func restoreBrightness() {
         #if os(iOS) && !targetEnvironment(macCatalyst)
+        stopDimCheck()
         guard let brightnessBeforeDimming else { return }
         Current.setScreenBrightness(brightnessBeforeDimming)
         self.brightnessBeforeDimming = nil
@@ -369,50 +483,5 @@ struct KioskActivityDetector: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         (uiView as? ActivityDetectingView)?.onActivity = onActivity
-    }
-}
-
-private final class ActivityDetectingView: UIView, UIGestureRecognizerDelegate {
-    var onActivity: (() -> Void)?
-    private weak var recognizer: AnyTouchRecognizer?
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-
-        if let recognizer {
-            recognizer.view?.removeGestureRecognizer(recognizer)
-            self.recognizer = nil
-        }
-
-        guard let window else { return }
-        let recognizer = AnyTouchRecognizer()
-        recognizer.onTouch = { [weak self] in self?.onActivity?() }
-        recognizer.cancelsTouchesInView = false
-        recognizer.delaysTouchesBegan = false
-        recognizer.delaysTouchesEnded = false
-        recognizer.delegate = self
-        window.addGestureRecognizer(recognizer)
-        self.recognizer = recognizer
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        true
-    }
-}
-
-private final class AnyTouchRecognizer: UIGestureRecognizer {
-    var onTouch: (() -> Void)?
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesBegan(touches, with: event)
-        onTouch?()
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesMoved(touches, with: event)
-        onTouch?()
     }
 }

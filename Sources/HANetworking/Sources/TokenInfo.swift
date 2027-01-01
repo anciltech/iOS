@@ -1,15 +1,7 @@
 import Alamofire
 import Foundation
-import ObjectMapper
 
-public struct TokenInfo: ImmutableMappable, Codable, Equatable {
-    public struct TokenInfoContext: MapContext {
-        public var oldTokenInfo: TokenInfo
-        public init(oldTokenInfo: TokenInfo) {
-            self.oldTokenInfo = oldTokenInfo
-        }
-    }
-
+public struct TokenInfo: Codable, Equatable {
     public var accessToken: String
     public var expiration: Date
     public var refreshToken: String
@@ -18,18 +10,6 @@ public struct TokenInfo: ImmutableMappable, Codable, Equatable {
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.expiration = expiration
-    }
-
-    public init(map: Map) throws {
-        self.accessToken = try map.value("access_token")
-        if let context = map.context as? TokenInfoContext {
-            self.refreshToken = context.oldTokenInfo.refreshToken
-        } else {
-            self.refreshToken = try map.value("refresh_token")
-        }
-
-        let ttlInSeconds: Int = try map.value("expires_in")
-        self.expiration = Date(timeIntervalSinceNow: TimeInterval(ttlInSeconds))
     }
 
     public static func == (lhs: TokenInfo, rhs: TokenInfo) -> Bool {

@@ -32,6 +32,40 @@ struct WidgetEntityState: Codable {
 struct WidgetEntitiesStateCache: Codable {
     let cacheCreatedDate: Date
     let states: [MagicItem: WidgetEntityState]
+
+    private static let invalidationFileName = "states-invalidated-at"
+
+    /// Marks every cache in `directory` as out of date, without deleting the states it holds.
+    ///
+    /// A cache is otherwise trusted for a moment after it is written, because iOS asks for the same
+    /// timeline several times in a row. An action a tile just ran changes the states, so the reload
+    /// that follows it has to fetch them even when the cache was written a moment ago: showing the
+    /// cached state would undo what the tile shows and send the next tap in the wrong direction.
+    static func invalidateAll(in directory: URL = AppConstants.widgetsCacheURL) {
+        // Never moved back: an invalidation can't make an older one count for less.
+        let date = max(Current.date(), invalidationDate(in: directory) ?? .distantPast)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(String(date.timeIntervalSinceReferenceDate).utf8)
+                .write(to: directory.appendingPathComponent(invalidationFileName))
+        } catch {
+            Current.Log.error("Failed to invalidate widget state caches: \(error.localizedDescription)")
+        }
+    }
+
+    /// Whether this cache was written before the caches in `directory` were last invalidated.
+    func isInvalidated(in directory: URL) -> Bool {
+        guard let invalidationDate = Self.invalidationDate(in: directory) else { return false }
+        return cacheCreatedDate <= invalidationDate
+    }
+
+    private static func invalidationDate(in directory: URL) -> Date? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(invalidationFileName)),
+              let interval = TimeInterval(String(decoding: data, as: UTF8.self)) else {
+            return nil
+        }
+        return Date(timeIntervalSinceReferenceDate: interval)
+    }
 }
 
 @available(iOS 17, *)
@@ -39,12 +73,12 @@ protocol WidgetSingleEntryTimelineProvider: AppIntentTimelineProvider {
     var expiration: Measurement<UnitDuration> { get }
     /// What the widget shows before it has an entry. Defaults to the gallery mock, which is what
     /// the system redacts and draws while a real entry is on its way.
-    func makePlaceholder(in context: Context) -> Entry
+    func makePlaceholder(in context: some WidgetTimelineContext) -> Entry
     /// Mocked entry for the widget gallery. See `WidgetPreviewSample` for why previews never read
     /// real data.
-    func makePreviewEntry(in context: Context) -> Entry
-    func makeSnapshotEntry(for configuration: Intent, in context: Context) async -> Entry
-    func makeTimelineEntry(for configuration: Intent, in context: Context) async -> Entry
+    func makePreviewEntry(in context: some WidgetTimelineContext) -> Entry
+    func makeSnapshotEntry(for configuration: Intent, in context: some WidgetTimelineContext) async -> Entry
+    func makeTimelineEntry(for configuration: Intent, in context: some WidgetTimelineContext) async -> Entry
 }
 
 @available(iOS 17, *)
@@ -52,15 +86,15 @@ extension WidgetSingleEntryTimelineProvider {
     /// The gallery renders the placeholder, redacted, until the snapshot arrives. Serving the same
     /// mock keeps the card from flipping from one shape to another as it loads, and keeps the
     /// placeholder as free of real data — and of the reads that fetch it — as the preview.
-    func makePlaceholder(in context: Context) -> Entry {
+    func makePlaceholder(in context: some WidgetTimelineContext) -> Entry {
         makePreviewEntry(in: context)
     }
 
-    func placeholder(in context: Context) -> Entry {
+    func placeholder(in context: some WidgetTimelineContext) -> Entry {
         makePlaceholder(in: context)
     }
 
-    func snapshot(for configuration: Intent, in context: Context) async -> Entry {
+    func snapshot(for configuration: Intent, in context: some WidgetTimelineContext) async -> Entry {
         // `context.isPreview` is WidgetKit's hook for the gallery, which renders every family with
         // an unconfigured intent. Serve the mock there so browsing the picker costs no database
         // read, cache write or server round trip.
@@ -70,7 +104,7 @@ extension WidgetSingleEntryTimelineProvider {
         return await makeSnapshotEntry(for: configuration, in: context)
     }
 
-    func timeline(for configuration: Intent, in context: Context) async -> Timeline<Entry> {
+    func timeline(for configuration: Intent, in context: some WidgetTimelineContext) async -> Timeline<Entry> {
         if context.isPreview {
             return .init(entries: [makePreviewEntry(in: context)], policy: .never)
         }
@@ -124,7 +158,8 @@ struct WidgetEntityStateProvider {
 
         let cache = readCache()
 
-        if let cache, cache.cacheCreatedDate.timeIntervalSinceNow > -cacheValiditySeconds {
+        if let cache, cache.cacheCreatedDate.timeIntervalSinceNow > -cacheValiditySeconds,
+           !cache.isInvalidated(in: cacheURL().deletingLastPathComponent()) {
             Current.Log.verbose("\(logPrefix) widget states cache is still valid, returning cached states")
             return cache.states
         }

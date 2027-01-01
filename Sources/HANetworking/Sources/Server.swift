@@ -47,6 +47,7 @@ public extension ServerSettingKey {
     static var registeredDeviceID: ServerSettingKey<String?> { "registered_device_id" }
     static var locationPrivacy: ServerSettingKey<ServerLocationPrivacy> { "privacy_location" }
     static var sensorPrivacy: ServerSettingKey<ServerSensorPrivacy> { "privacy_sensor" }
+    static var tokenOwner: ServerSettingKey<ServerTokenOwner> { "token_owner" }
 }
 
 public struct ServerInfo: Codable, Equatable {
@@ -251,6 +252,32 @@ public extension ServerInfo {
     var requiresReauthenticationAfterMirrorRestore: Bool {
         token == Self.mirrorPlaceholderToken
     }
+
+    /// What a watch makes of this server as its iPhone sends it, when it has the server already.
+    ///
+    /// Only a server that came with the iPhone's session before watches had their own goes on taking its
+    /// tokens. One the watch signed in to, or is still to sign in to, stays as it is.
+    func restored(over current: ServerInfo) -> ServerInfo {
+        var restored = self
+        let owner = current.setting(for: .tokenOwner)
+        let isShared = owner == .iPhone && !current.token.refreshToken.isEmpty
+        // A token refreshed here is not swapped for an older one either: the server would reject it.
+        if !isShared || current.token.expiration > token.expiration {
+            restored.token = current.token
+        }
+        // Left out for the default, which no server had a value for before.
+        if owner != .defaultSettingValue {
+            restored.setSetting(value: owner, for: .tokenOwner)
+        }
+        return restored
+    }
+
+    /// What a watch makes of a server its iPhone sends for the first time: it has to sign in to it.
+    var withoutSession: ServerInfo {
+        var info = self
+        info.token = Self.mirrorPlaceholderToken
+        return info
+    }
 }
 
 public final class Server: Hashable, Comparable, CustomStringConvertible {
@@ -262,6 +289,8 @@ public final class Server: Hashable, Comparable, CustomStringConvertible {
             getter()
         }
         set {
+            updateLock.lock()
+            defer { updateLock.unlock() }
             let oldValue = getter()
             let didUpdate = setter(newValue)
             if newValue != oldValue, didUpdate {
@@ -274,7 +303,12 @@ public final class Server: Hashable, Comparable, CustomStringConvertible {
         }
     }
 
+    /// Reads the info, lets `block` change it and writes it back as one step, so two updates at the
+    /// same moment cannot both start from the same value and have the later write undo the earlier
+    /// one: a token refresh finishing while a login is being stored, for instance.
     public func update(_ block: (inout ServerInfo) -> Void) {
+        updateLock.lock()
+        defer { updateLock.unlock() }
         var value = info
         block(&value)
         info = value
@@ -295,6 +329,8 @@ public final class Server: Hashable, Comparable, CustomStringConvertible {
     private let getter: Getter
     private let setter: Setter
     private var observers = [UUID: Observer]()
+    /// Recursive, since a block passed to `update` may itself update the server.
+    private let updateLock = NSRecursiveLock()
 
     public init(
         identifier: Identifier<Server>,

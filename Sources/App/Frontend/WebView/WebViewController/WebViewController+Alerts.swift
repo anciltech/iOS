@@ -445,6 +445,10 @@ private final class BannerOverlayView: UIView {
 extension WebViewController {
     func show(alert: ServerAlert) {
         Current.Log.info("showing alert \(alert)")
+        if #available(iOS 18, *) {
+            ToastPresenter.shared.show(toast: Toast(serverAlert: alert))
+            return
+        }
         showBanner(request: .init(
             id: alert.id,
             title: nil,
@@ -459,9 +463,6 @@ extension WebViewController {
                     URLOpener.shared.open(alert.url, options: [:], completionHandler: nil)
                 }
             ),
-            onDismiss: {
-                Current.serverAlerter.markHandled(alert: alert)
-            },
             dimmingAccessibilityLabel: L10n.cancelLabel
         ))
     }

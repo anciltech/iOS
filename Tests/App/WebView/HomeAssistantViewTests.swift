@@ -1,3 +1,4 @@
+import Combine
 @testable import HomeAssistant
 @testable import Shared
 import UIKit
@@ -180,33 +181,160 @@ final class HomeAssistantViewTests: XCTestCase {
         XCTAssertTrue(sut.shouldShowStandByView)
         XCTAssertEqual(sut.standByOpacity, 1)
         XCTAssertEqual(overlayState.connectionState, .unknown)
-        XCTAssertFalse(sut.loaderMinimumDurationElapsed)
+        XCTAssertFalse(sut.emptyStateDelayElapsed)
     }
 
-    /// The loader holds for its minimum duration whatever the frontend reports in the meantime, and comes
-    /// down on its own once that has elapsed.
-    func testTheLoaderComesDownOnItsOwnOnceItsMinimumDurationHasElapsed() async {
+    /// The loader is not held for any minimum time: a frontend that is ready is shown right away.
+    func testTheLoaderComesDownAsSoonAsTheFrontendHasLoaded() async {
         let overlayState = WebFrontendOverlayState()
         let sut = HomeAssistantViewModel(
             server: server(version: .frontendLoadedExternalBus),
             overlayState: overlayState
         )
-        sut.loaderMinimumDuration = .milliseconds(20)
         overlayState.isLoading = true
-        overlayState.connectionState = .loaded
-        XCTAssertFalse(sut.loaderMinimumDurationElapsed)
         XCTAssertTrue(sut.isFullScreenLoaderVisible)
 
-        await waitUntil { sut.loaderMinimumDurationElapsed }
+        overlayState.connectionState = .loaded
 
+        XCTAssertFalse(sut.emptyStateDelayElapsed)
         XCTAssertFalse(sut.isFullScreenLoaderVisible)
+        XCTAssertFalse(sut.isWebViewCoveredByStandBy)
         await waitUntil { !sut.isFullScreenLoaderMounted }
+    }
+
+    /// An empty state is the one thing a load still holds back, so a failure that is gone a moment later
+    /// does not flash.
+    func testAnEmptyStateIsHeldBackUntilItsDelayHasElapsed() async {
+        let overlayState = WebFrontendOverlayState()
+        let sut = HomeAssistantViewModel(
+            server: server(version: .frontendLoadedExternalBus),
+            overlayState: overlayState
+        )
+        sut.emptyStateDelay = .milliseconds(20)
+        overlayState.isLoading = true
+        overlayState.emptyState = emptyStateContent()
+        XCTAssertNil(sut.displayedEmptyState)
+
+        await waitUntil { sut.emptyStateDelayElapsed }
+
+        XCTAssertNotNil(sut.displayedEmptyState)
+        XCTAssertTrue(sut.isFullScreenLoaderVisible)
+    }
+
+    func testDisappearingFadesTheFrontendOutAndStopsTheEmptyStateDelay() async {
+        let overlayState = WebFrontendOverlayState()
+        let sut = HomeAssistantViewModel(server: Server.fake(), overlayState: overlayState)
+        sut.emptyStateDelay = .milliseconds(20)
+        overlayState.isLoading = true
+        sut.fade(to: 1, reduceMotion: true)
+
+        sut.disappear(reduceMotion: true)
+
+        XCTAssertEqual(sut.contentOpacity, 0)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(sut.emptyStateDelayElapsed)
     }
 
     func testStandByViewIsVisibleWhileTheLoaderIsUp() {
         let sut = HomeAssistantViewModel(server: Server.fake())
 
         XCTAssertTrue(sut.isStandByViewVisible)
+    }
+
+    // MARK: - The App Labs native home: no web frontend at all
+
+    /// The app's own pages have no frontend loading behind them, so there is no loader to show.
+    func testStandByViewIsHiddenWhileTheNativeHomeIsOn() {
+        let sut = HomeAssistantViewModel(server: Server.fake(), nativeHomeState: NativeHomeState(isEnabled: true))
+
+        XCTAssertTrue(sut.isNativeHome)
+        XCTAssertFalse(sut.isStandByViewVisible)
+    }
+
+    func testNoWebViewIsMadeWhileTheNativeHomeIsOn() {
+        var webViewControllers = 0
+        var nativeFrontends: [NativeHomeFrontend] = []
+        let server = Server.fake()
+        let sut = HomeAssistantViewModel(
+            server: server,
+            nativeHomeState: NativeHomeState(isEnabled: true),
+            onWebViewController: { _ in webViewControllers += 1 },
+            onNativeFrontend: { nativeFrontends.append($0) }
+        )
+
+        // Whoever asks, as the tab bar's slot does when it comes on screen.
+        sut.ensureWebViewController()
+        sut.resetWebFrontend()
+        sut.ensureWebViewController()
+
+        XCTAssertNil(sut.webViewController)
+        XCTAssertEqual(webViewControllers, 0)
+        XCTAssertEqual(nativeFrontends.count, 1)
+        XCTAssertIdentical(nativeFrontends.first, sut.nativeFrontend)
+        XCTAssertIdentical(nativeFrontends.first?.server, server)
+    }
+
+    func testSwitchingTheNativeHomeOnTakesTheWebViewDown() throws {
+        var nativeFrontends = 0
+        let sut = HomeAssistantViewModel(
+            server: Server.fake(),
+            nativeHomeState: NativeHomeState(isEnabled: false),
+            onNativeFrontend: { _ in nativeFrontends += 1 }
+        )
+        sut.ensureWebViewController()
+        let controller = try XCTUnwrap(sut.webViewController)
+        XCTAssertNil(sut.nativeFrontend)
+
+        sut.nativeHomeDidChange(isEnabled: true)
+
+        XCTAssertTrue(controller.isRetired)
+        XCTAssertNil(sut.webViewController)
+        XCTAssertNotNil(sut.nativeFrontend)
+        XCTAssertEqual(nativeFrontends, 1)
+        XCTAssertFalse(sut.isStandByViewVisible)
+
+        // And nothing brings one back for as long as it is on.
+        sut.ensureWebViewController()
+        XCTAssertNil(sut.webViewController)
+    }
+
+    func testSwitchingTheNativeHomeOffBringsTheWebFrontendBack() {
+        let sut = HomeAssistantViewModel(server: Server.fake(), nativeHomeState: NativeHomeState(isEnabled: true))
+
+        sut.nativeHomeDidChange(isEnabled: false)
+
+        XCTAssertFalse(sut.isNativeHome)
+        XCTAssertNil(sut.nativeFrontend)
+        XCTAssertTrue(sut.isStandByViewVisible)
+        sut.ensureWebViewController()
+        XCTAssertNotNil(sut.webViewController)
+        sut.webViewController?.retireFrontend()
+    }
+
+    /// The tabs and the bar's buttons have no frontend to send anything to: a tab is one of the
+    /// app's own pages, and what has no native version yet is said.
+    func testTheTabBarIsServedByTheAppsOwnPagesWhileTheNativeHomeIsOn() {
+        let overlayState = WebFrontendOverlayState()
+        let sut = HomeAssistantViewModel(
+            server: Server.fake(),
+            overlayState: overlayState,
+            nativeHomeState: NativeHomeState(isEnabled: true)
+        )
+        let router = sut.tabBar.nativeHome.router
+
+        sut.sidebar.onNavigate?("/energy")
+        XCTAssertEqual(overlayState.currentPath, "/energy")
+
+        sut.tabBar.onQuickSearch?()
+        XCTAssertTrue(router.isShowingSearch)
+        XCTAssertNil(router.unsupportedAction)
+
+        sut.tabBar.onAssist?(nil)
+        XCTAssertNotNil(router.assist)
+
+        sut.sidebar.onShowNotifications?()
+        XCTAssertTrue(router.isShowingNotifications)
+        XCTAssertNil(sut.webViewController)
     }
 
     /// The no-active-URL block replaces the whole frontend, stand-by included, so nothing is layered over it.
@@ -226,7 +354,6 @@ final class HomeAssistantViewTests: XCTestCase {
             server: server(version: Version(major: 2026, minor: 7, patch: 0)),
             overlayState: overlayState
         )
-        sut.loaderMinimumDurationElapsed = true
 
         overlayState.connectionState = .connected
 
@@ -239,7 +366,6 @@ final class HomeAssistantViewTests: XCTestCase {
             server: server(version: .frontendLoadedExternalBus),
             overlayState: overlayState
         )
-        sut.loaderMinimumDurationElapsed = true
 
         overlayState.connectionState = .connected
 
@@ -252,7 +378,6 @@ final class HomeAssistantViewTests: XCTestCase {
             server: server(version: .frontendLoadedExternalBus),
             overlayState: overlayState
         )
-        sut.loaderMinimumDurationElapsed = true
 
         overlayState.connectionState = .loaded
 
@@ -265,14 +390,12 @@ final class HomeAssistantViewTests: XCTestCase {
             server: server(version: .frontendLoadedExternalBus),
             overlayState: overlayState
         )
-        sut.loaderMinimumDurationElapsed = true
         overlayState.connectionState = .loaded
         XCTAssertFalse(sut.isFullScreenLoaderVisible)
 
         // Pull-to-refresh / app-side refresh loads the document from scratch, so the fresh frontend
         // instance must fire `frontend/loaded` again before plain `connected` can dismiss the loader.
         overlayState.isLoading = true
-        sut.loaderMinimumDurationElapsed = true
         overlayState.connectionState = .connected
         XCTAssertTrue(sut.isFullScreenLoaderVisible)
 
@@ -287,12 +410,15 @@ final class HomeAssistantViewTests: XCTestCase {
             overlayState: overlayState
         )
 
-        // `frontend/loaded` arrives while the loader minimum duration is still running, then the websocket
-        // blips; the living page fires `loaded` only once, so the reconnect reports plain `connected`.
+        // `frontend/loaded` takes the loader down, then the websocket blips and an empty state brings it
+        // back; the living page fires `loaded` only once, so the reconnect reports plain `connected`.
         overlayState.connectionState = .loaded
         overlayState.connectionState = .disconnected
-        sut.loaderMinimumDurationElapsed = true
+        overlayState.emptyState = emptyStateContent()
+        XCTAssertTrue(sut.isFullScreenLoaderVisible)
+
         overlayState.connectionState = .connected
+        overlayState.emptyState = nil
 
         XCTAssertFalse(sut.isFullScreenLoaderVisible)
     }
@@ -403,7 +529,6 @@ final class HomeAssistantViewTests: XCTestCase {
             overlayState: overlayState
         )
         sut.fade(to: 1, reduceMotion: true)
-        sut.loaderMinimumDurationElapsed = true
         XCTAssertTrue(sut.isWebViewCoveredByStandBy)
         XCTAssertEqual(sut.webViewContentOpacity, 0)
 
@@ -420,7 +545,6 @@ final class HomeAssistantViewTests: XCTestCase {
             overlayState: overlayState
         )
         sut.fade(to: 1, reduceMotion: true)
-        sut.loaderMinimumDurationElapsed = true
         overlayState.connectionState = .loaded
         XCTAssertFalse(sut.isWebViewCoveredByStandBy)
 
@@ -482,6 +606,63 @@ final class HomeAssistantViewTests: XCTestCase {
         XCTAssertNotEqual(sut.webViewResetID, initialResetID)
         XCTAssertFalse(overlayState.showsNoActiveURL)
         XCTAssertTrue(sut.isFullScreenLoaderMounted)
+    }
+
+    func testPullToRefreshReloadsWithoutCleaningTheFrontendCache() {
+        let previousHandler = Current.websiteDataStoreHandler
+        let previousDate = Current.date
+        defer {
+            Current.websiteDataStoreHandler = previousHandler
+            Current.date = previousDate
+        }
+        let handler = FakeWebsiteDataStoreHandler()
+        Current.websiteDataStoreHandler = handler
+        var now = Date(timeIntervalSince1970: 1000)
+        Current.date = { now }
+        let sut = HomeAssistantViewModel(server: Server.fake())
+        var reloads = 0
+        sut.pullToRefreshReload = { _ in reloads += 1 }
+
+        sut.performPullToRefresh(using: nil)
+        now.addTimeInterval(10)
+        sut.performPullToRefresh(using: nil)
+
+        XCTAssertEqual(reloads, 2)
+        XCTAssertEqual(handler.cleanCacheCallCount, 0)
+    }
+
+    func testASecondPullToRefreshWithinTenSecondsCleansTheFrontendCacheOnceBeforeReloading() {
+        let previousHandler = Current.websiteDataStoreHandler
+        let previousDate = Current.date
+        defer {
+            Current.websiteDataStoreHandler = previousHandler
+            Current.date = previousDate
+        }
+        let handler = FakeWebsiteDataStoreHandler()
+        Current.websiteDataStoreHandler = handler
+        var now = Date(timeIntervalSince1970: 1000)
+        Current.date = { now }
+        let sut = HomeAssistantViewModel(server: Server.fake())
+        var reloads = 0
+        sut.pullToRefreshReload = { _ in reloads += 1 }
+
+        sut.performPullToRefresh(using: nil)
+        now.addTimeInterval(9)
+        sut.performPullToRefresh(using: nil)
+
+        XCTAssertEqual(reloads, 1)
+        XCTAssertEqual(handler.cleanCacheCallCount, 1)
+        XCTAssertEqual(handler.lastDataTypes, WebsiteDataStoreHandlerImpl.frontendAssetDataTypes)
+
+        handler.invokePendingCompletion()
+
+        XCTAssertEqual(reloads, 2)
+
+        now.addTimeInterval(1)
+        sut.performPullToRefresh(using: nil)
+
+        XCTAssertEqual(reloads, 3)
+        XCTAssertEqual(handler.cleanCacheCallCount, 1)
     }
 
     func testWatchdogUncoversTheFrontendWhenItsPageHasRenderedSomething() async {
@@ -575,7 +756,6 @@ final class HomeAssistantViewTests: XCTestCase {
             server: server(version: .frontendLoadedExternalBus),
             overlayState: overlayState
         )
-        sut.loaderMinimumDurationElapsed = true
 
         overlayState.connectionState = .loaded
 
@@ -646,7 +826,7 @@ final class HomeAssistantViewTests: XCTestCase {
             settingsAction: {},
             errorDetailsAction: {},
             reauthAction: { _ in },
-            clientCertificateAction: {},
+            certificateAction: {},
             dismissAction: {}
         )
     }

@@ -13,11 +13,16 @@ import XCTest
 class TokenManagerRefreshTokenRejectionTests: XCTestCase {
     private var stubDescriptor: HTTPStubsDescriptor?
     private var previousReauthenticationHandler: ((Server, Int, String) -> Void)!
+    private var previousPrefs: UserDefaults!
+    private var prefsSuiteName = ""
 
     private let recorder = RequestRecorder()
 
-    override func setUp() {
-        super.setUp()
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        previousPrefs = HANetworkingEnvironment.current.prefs
+        prefsSuiteName = "TokenManagerRefreshTokenRejectionTests-\(UUID().uuidString)"
+        HANetworkingEnvironment.current.prefs = try XCTUnwrap(UserDefaults(suiteName: prefsSuiteName))
         previousReauthenticationHandler = HANetworkingEnvironment.current.handleReauthenticationRequired
         HANetworkingEnvironment.current.handleReauthenticationRequired = { [recorder] _, _, _ in
             recorder.recordReauthentication()
@@ -30,7 +35,77 @@ class TokenManagerRefreshTokenRejectionTests: XCTestCase {
             HTTPStubs.removeStub(stubDescriptor)
         }
         stubDescriptor = nil
+        HANetworkingEnvironment.current.prefs.removePersistentDomain(forName: prefsSuiteName)
+        HANetworkingEnvironment.current.prefs = previousPrefs
         super.tearDown()
+    }
+
+    func testTokenAcceptedAgainAfterARefusalIsAnsweredByAnotherServer() async {
+        let server = Self.serverWithExpiredToken()
+        stubRefreshToken(.rejection)
+        await assertRefused(TokenManager(server: server).bearerToken)
+        XCTAssertFalse(TokenManager(server: server).isAnsweredByAnotherServer)
+
+        stubRefreshToken(.success)
+        _ = await settle(TokenManager(server: server).bearerToken)
+
+        XCTAssertTrue(TokenManager(server: server).isAnsweredByAnotherServer)
+    }
+
+    func testRotatedTokenAcceptedAfterARefusalIsAnsweredByAnotherServer() async {
+        let server = Self.serverWithExpiredToken()
+        stubRefreshToken(.rejection)
+        await assertRefused(TokenManager(server: server).bearerToken)
+
+        stubRefreshToken(.successWithRefreshToken)
+        _ = await settle(TokenManager(server: server).bearerToken)
+
+        XCTAssertEqual(server.info.token.refreshToken, "RefreshedRefreshToken")
+        XCTAssertTrue(TokenManager(server: server).isAnsweredByAnotherServer)
+    }
+
+    func testTokenRefusedRightAfterBeingIssuedIsAnsweredByAnotherServer() async {
+        let server = Self.serverWithExpiredToken()
+        RefreshTokenHistory().recordIssue(of: server.info.token.refreshToken, for: server.identifier.rawValue)
+        stubRefreshToken(.rejection)
+
+        await assertRefused(TokenManager(server: server).bearerToken)
+
+        XCTAssertTrue(TokenManager(server: server).isAnsweredByAnotherServer)
+    }
+
+    func testTokenRefusedRightAfterASuccessfulRefreshIsAnsweredByAnotherServer() async {
+        let server = Self.serverWithExpiredToken()
+        let tokenManager = TokenManager(server: server)
+        stubRefreshToken(.success)
+        _ = await settle(tokenManager.bearerToken)
+
+        stubRefreshToken(.rejection)
+        await assertRefused(tokenManager.authDictionaryForWebView(forceRefresh: true))
+
+        XCTAssertTrue(tokenManager.isAnsweredByAnotherServer)
+    }
+
+    func testTokenRefusedLongAfterBeingIssuedIsNotAnsweredByAnotherServer() async {
+        let server = Self.serverWithExpiredToken()
+        let previousDate = HANetworkingEnvironment.current.date
+        HANetworkingEnvironment.current.date = { Date(timeIntervalSinceNow: -120) }
+        RefreshTokenHistory().recordIssue(of: server.info.token.refreshToken, for: server.identifier.rawValue)
+        HANetworkingEnvironment.current.date = previousDate
+        stubRefreshToken(.rejection)
+
+        await assertRefused(TokenManager(server: server).bearerToken)
+
+        XCTAssertFalse(TokenManager(server: server).isAnsweredByAnotherServer)
+    }
+
+    func testRefusalAloneIsNotAnsweredByAnotherServer() async {
+        let server = Self.serverWithExpiredToken()
+        stubRefreshToken(.rejection)
+
+        await assertRefused(TokenManager(server: server).bearerToken)
+
+        XCTAssertFalse(TokenManager(server: server).isAnsweredByAnotherServer)
     }
 
     /// The incident this guards against: one revoked session turned into sixteen refusals in
@@ -123,6 +198,26 @@ class TokenManagerRefreshTokenRejectionTests: XCTestCase {
         XCTAssertEqual(recorder.lastSentRefreshToken, "ReauthenticatedRefreshToken")
     }
 
+    /// A refresh response that names no refresh token leaves the stored one valid.
+    func testRefreshWithoutRefreshTokenKeepsTheStoredOne() async throws {
+        stubRefreshToken(.success)
+        let server = Self.serverWithExpiredToken()
+        let tokenManager = TokenManager(server: server)
+
+        _ = try await settle(tokenManager.bearerToken).get()
+        XCTAssertEqual(server.info.token.refreshToken, "FakeRefreshToken")
+    }
+
+    /// The server may answer a refresh with the refresh token to use next (RFC 6749 section 6).
+    func testRefreshTokenFromTheResponseIsStored() async throws {
+        stubRefreshToken(.successWithRefreshToken)
+        let server = Self.serverWithExpiredToken()
+        let tokenManager = TokenManager(server: server)
+
+        _ = try await settle(tokenManager.bearerToken).get()
+        XCTAssertEqual(server.info.token.refreshToken, "RefreshedRefreshToken")
+    }
+
     /// Re-authenticating while a refresh of the previous session is in flight stores a new session;
     /// the refresh answering afterwards must not put the previous one back.
     func testRefreshFinishingAfterReauthenticationKeepsTheNewSession() async {
@@ -136,6 +231,24 @@ class TokenManagerRefreshTokenRejectionTests: XCTestCase {
         _ = await settle(refresh)
 
         XCTAssertEqual(server.info.token, Self.reauthenticatedToken)
+    }
+
+    func testRefreshFinishingAfterRevocationIsNotUsed() async {
+        stubRefreshToken(.success, delay: 0.5)
+        let server = Self.serverWithExpiredToken()
+        let tokenManager = TokenManager(server: server)
+
+        let refresh = tokenManager.bearerToken
+        await waitForRequest()
+        tokenManager.handleTokenRevoked()
+        let result = await settle(refresh)
+
+        guard case let .failure(error) = result else {
+            return XCTFail("a refresh of a revoked session must not hand out its token")
+        }
+        XCTAssertEqual(error as? TokenManager.TokenError, .reauthenticationRequired)
+        XCTAssertEqual(server.info.token.accessToken, "FakeAccessToken")
+        XCTAssertEqual(server.info.token.refreshToken, "")
     }
 
     /// The previous session being refused after the user already signed in again says nothing about
@@ -222,7 +335,7 @@ class TokenManagerRefreshTokenRejectionTests: XCTestCase {
     /// outcome while there is nothing to sign it with.
     func testInterceptorDoesNotSignWithPlaceholderCredentials() throws {
         stubRefreshToken(.rejection)
-        let url = try XCTUnwrap(URL(string: "http://homeassistant.local:8123/api/"))
+        let url = try XCTUnwrap(URL(string: "http://homeassistant.invalid:8123/api/"))
         let server = Server.fake(update: { $0.token = ServerInfo.mirrorPlaceholderToken })
         let tokenManager = TokenManager(server: server)
         let interceptor = tokenManager.authenticationInterceptor
@@ -240,6 +353,40 @@ class TokenManagerRefreshTokenRejectionTests: XCTestCase {
             XCTFail("signed a request with \(request.value(forHTTPHeaderField: "Authorization") ?? "no header")")
         }
         XCTAssertEqual(recorder.requestCount, 0)
+    }
+
+    /// The caller that drove the refused refresh gets the server's refusal the way it always did:
+    /// as Alamofire's failed validation, from which the reason can be read.
+    func testServerRefusalReachesTheCallerAsAlamofireReportsIt() async {
+        stubRefreshToken(.rejection)
+        let tokenManager = TokenManager(server: Self.serverWithExpiredToken())
+
+        let error = await assertRefused(tokenManager.bearerToken)
+
+        guard case AFError.responseValidationFailed(reason: .customValidationFailed)? = error else {
+            return XCTFail("expected Alamofire's failed validation, got \(String(describing: error))")
+        }
+        XCTAssertEqual(error?.authenticationAPIError?.shouldRequireReauthentication, true)
+    }
+
+    /// A refresh the Alamofire interceptor drives goes the same way, and hands back the token that
+    /// was stored.
+    func testInterceptorRefreshHandsBackTheRefreshedToken() throws {
+        stubRefreshToken(.success)
+        let server = Self.serverWithExpiredToken()
+        let tokenManager = TokenManager(server: server)
+
+        var refresh: Swift.Result<TokenInfo, Error>?
+        let refreshed = expectation(description: "token refreshed")
+        tokenManager.refresh(server.info.token, for: Session.default) { result in
+            refresh = result
+            refreshed.fulfill()
+        }
+        wait(for: [refreshed], timeout: 10)
+
+        XCTAssertEqual(try XCTUnwrap(refresh).get().accessToken, "RefreshedAccessToken")
+        XCTAssertEqual(server.info.token.accessToken, "RefreshedAccessToken")
+        XCTAssertEqual(recorder.requestCount, 1)
     }
 
     // MARK: - Helpers
@@ -277,6 +424,7 @@ class TokenManagerRefreshTokenRejectionTests: XCTestCase {
         case rejection
         case serverError
         case success
+        case successWithRefreshToken
     }
 
     private func stubRefreshToken(_ outcome: RefreshOutcome, delay: TimeInterval = 0) {
@@ -304,6 +452,16 @@ class TokenManagerRefreshTokenRejectionTests: XCTestCase {
             case .success:
                 response = HTTPStubsResponse(
                     jsonObject: ["access_token": "RefreshedAccessToken", "expires_in": 1800],
+                    statusCode: 200,
+                    headers: nil
+                )
+            case .successWithRefreshToken:
+                response = HTTPStubsResponse(
+                    jsonObject: [
+                        "access_token": "RefreshedAccessToken",
+                        "refresh_token": "RefreshedRefreshToken",
+                        "expires_in": 1800,
+                    ],
                     statusCode: 200,
                     headers: nil
                 )

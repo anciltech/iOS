@@ -45,6 +45,28 @@ public extension XCGLogger {
     }
 
     func archiveURL() -> URL? {
+        // Decided here and not in a default argument, which is compiled into the caller's module.
+        archiveURL(sanitized: LogRedaction.isEnabled)
+    }
+
+    /// Builds the archive away from the calling thread: copying the database and zipping every log
+    /// is too much for the main one.
+    func makeArchive() async -> URL? {
+        await Self.makeArchive { self.archiveURL() }
+    }
+
+    /// Runs `build` on a queue of its own and hands back what it built.
+    internal static func makeArchive(building build: @escaping () -> URL?) async -> URL? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: build())
+            }
+        }
+    }
+
+    /// - Parameter sanitized: whether the database goes in as a copy with what is personal replaced.
+    ///   The logs and the client events need none: they are written without it.
+    func archiveURL(sanitized: Bool) -> URL? {
         Current.Log.verbose("Logs directory is: \(Shared.AppConstants.LogsDirectory)")
 
         guard !Current.isCatalyst else {
@@ -54,7 +76,8 @@ public extension XCGLogger {
         let fileManager = FileManager.default
 
         let fileName = DateFormatter(
-            withFormat: "yyyy-MM-dd'_'HH'.'mm'.'ssZ'.logs.zip'",
+            // To the millisecond: two archives built in the same second must not be one file.
+            withFormat: "yyyy-MM-dd'_'HH'.'mm'.'ss'.'SSSZ'.logs.zip'",
             locale: "en_US_POSIX"
         ).string(from: Date())
 
@@ -66,12 +89,19 @@ public extension XCGLogger {
             return nil
         }
 
+        // Where the sanitized copy of the database is written, until it is in the archive.
+        let copies = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? fileManager.createDirectory(at: copies, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: copies) }
+
         do {
             // In case App config does not exist it can safely fail
             do {
                 try archive.addEntry(
                     with: AppConstants.appGRDBFile.lastPathComponent,
-                    fileURL: AppConstants.appGRDBFile
+                    fileURL: sanitized
+                        ? LogExportSanitizer.sanitizedCopy(ofDatabase: Current.database(), in: copies)
+                        : AppConstants.appGRDBFile
                 )
             } catch {
                 Current.Log

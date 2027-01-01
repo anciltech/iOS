@@ -1,5 +1,6 @@
 import Combine
 import Shared
+import SwiftUI
 import UIKit
 
 /// Observable state the `WebViewController` publishes to its SwiftUI host (`HomeAssistantView`) so blocking
@@ -44,6 +45,11 @@ final class WebFrontendOverlayState: ObservableObject {
     /// Catalyst (where the native status-bar view handles it).
     @Published var statusBarColor: UIColor?
 
+    /// The edges the web view runs to: all of them, or not the top one while the themed bar is there.
+    var ignoredSafeAreaEdges: Edge.Set {
+        statusBarColor == nil ? .all : [.horizontal, .bottom]
+    }
+
     /// Data + actions to render the empty state as a SwiftUI overlay in `HomeAssistantStandByView`. Built by
     /// `WebViewController`, which owns the connection state and the actions (retry / settings / error
     /// details / re-auth / certificate import).
@@ -56,8 +62,9 @@ final class WebFrontendOverlayState: ObservableObject {
         let settingsAction: () -> Void
         let errorDetailsAction: () -> Void
         let reauthAction: (ConnectionInfo.URLType) -> Void
-        /// Opens the client certificate import flow; the primary action of the client certificate styles.
-        let clientCertificateAction: () -> Void
+        /// Primary action of the certificate styles: trusts the server certificate or opens the client
+        /// certificate import, whichever the style is about.
+        let certificateAction: () -> Void
         let dismissAction: () -> Void
     }
 }

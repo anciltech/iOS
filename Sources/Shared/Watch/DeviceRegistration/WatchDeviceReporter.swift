@@ -19,6 +19,9 @@ public actor WatchDeviceReporter {
         public var settings: WatchSensorSettings
         public var registrations: WatchDeviceRegistrationStore
         public var servers: () -> [Server]
+        /// Whether the watch has a session with the server. One it was signed out of is told nothing, though
+        /// the registration would still take it.
+        public var isSignedIn: (Server) -> Bool
         /// Whether the server currently resolves to a URL the watch can reach.
         public var hasActiveURL: (Server) -> Bool
         public var currentSensors: () -> [WebhookSensor]
@@ -57,7 +60,8 @@ public actor WatchDeviceReporter {
             refreshZones: @escaping (Server, TimeInterval) async -> Bool = { _, _ in true },
             zonesContaining: @escaping (CLLocation, Server) -> [AppZone] = { _, _ in [] },
             isLocationClearPending: @escaping (Server) -> Bool = { _ in false },
-            locationCleared: @escaping (Server) -> Void = { _ in }
+            locationCleared: @escaping (Server) -> Void = { _ in },
+            isSignedIn: @escaping (Server) -> Bool = { $0.info.hasWatchSession }
         ) {
             self.settings = settings
             self.registrations = registrations
@@ -74,6 +78,7 @@ public actor WatchDeviceReporter {
             self.zonesContaining = zonesContaining
             self.isLocationClearPending = isLocationClearPending
             self.locationCleared = locationCleared
+            self.isSignedIn = isSignedIn
         }
     }
 
@@ -182,7 +187,7 @@ public actor WatchDeviceReporter {
     private func run(trigger: Trigger) async -> [Report] {
         Current.Log.info("reporting watch sensors (\(trigger.rawValue))")
 
-        let servers = dependencies.servers()
+        let servers = dependencies.servers().filter(dependencies.isSignedIn)
 
         // One fix serves every server, and is only taken when one the watch can reach receives it.
         let sharesLocation = servers.contains { server in
@@ -239,6 +244,8 @@ public actor WatchDeviceReporter {
                 location: location,
                 allowingReregistration: true
             )
+        } catch WatchDeviceReporterError.signedOut {
+            return .skipped(reason: "signed out")
         } catch {
             Current.Log.error("watch sensor report to \(server.info.name) failed: \(error)")
             return .failed("\(server.info.name): \(error.localizedDescription)")
@@ -256,7 +263,7 @@ public actor WatchDeviceReporter {
         do {
             let registration: WatchDeviceRegistration
             if let existing = store.registration(for: server.identifier) {
-                registration = try await renamedIfNeeded(existing, server: server, timeout: timeout)
+                registration = try await updatedIfNeeded(existing, server: server, timeout: timeout)
             } else {
                 registration = try await dependencies.register(server, timeout)
             }
@@ -279,18 +286,30 @@ public actor WatchDeviceReporter {
         }
     }
 
-    /// Sends `update_registration` when the device name changed since the registration was made.
-    private func renamedIfNeeded(
+    /// Sends `update_registration` when the device name, app version, model or OS version changed
+    /// since the registration was made or last updated.
+    private func updatedIfNeeded(
         _ registration: WatchDeviceRegistration,
         server: Server,
         timeout: TimeInterval
     ) async throws -> WatchDeviceRegistration {
-        let identity = dependencies.identity(server)
-        guard !WatchDeviceIdentity.isDeviceName(registration.deviceName, variantOf: identity.deviceName) else {
+        var identity = dependencies.identity(server)
+        let keepsName = WatchDeviceIdentity.isDeviceName(registration.deviceName, variantOf: identity.deviceName)
+        guard !keepsName || !registration.describesDevice(of: identity) else {
             return registration
         }
 
-        Current.Log.info("renaming watch registration with \(server.info.name) to \"\(identity.deviceName)\"")
+        if keepsName, let deviceName = registration.deviceName {
+            identity.deviceName = deviceName
+            Current.Log.info(
+                "updating watch registration with \(server.info.name) to \(identity.osName) \(identity.osVersion)"
+            )
+        } else {
+            Current.Log.info(
+                "renaming watch registration with \(server.info.name) to " +
+                    "\"\(LogRedaction.redact(identity.deviceName, as: .deviceName))\""
+            )
+        }
         _ = try await send(
             type: "update_registration",
             data: WatchDeviceRegistrar.updateRegistrationBody(identity: identity),
@@ -298,10 +317,10 @@ public actor WatchDeviceReporter {
             timeout: timeout
         )
 
-        var renamed = dependencies.registrations.registration(for: server.identifier) ?? registration
-        renamed.deviceName = identity.deviceName
-        try dependencies.registrations.set(renamed, for: server.identifier)
-        return renamed
+        var updated = dependencies.registrations.registration(for: server.identifier) ?? registration
+        updated.recordDevice(of: identity)
+        try dependencies.registrations.set(updated, for: server.identifier)
+        return updated
     }
 
     /// Registers whichever sensors Home Assistant doesn't know with their current enablement, then
@@ -440,7 +459,11 @@ public actor WatchDeviceReporter {
         for sensor in sensors {
             guard let uniqueID = sensor.UniqueID else { continue }
             let enabled = enabledIDs.contains(uniqueID)
-            let payload = WatchDeviceSensors.registrationPayload(sensor: sensor, enabled: enabled)
+            let payload = WatchDeviceSensors.registrationPayload(
+                sensor: sensor,
+                enabled: enabled,
+                serverVersion: server.info.version
+            )
             _ = try await send(type: "register_sensor", data: payload, server: server, timeout: timeout)
 
             var updated = store.registration(for: server.identifier) ?? registration
@@ -452,6 +475,10 @@ public actor WatchDeviceReporter {
     /// Sends through the stored registration, reading it fresh so a re-registration earlier in the
     /// run is what gets used. An empty body means Home Assistant no longer knows the webhook.
     private func send(type: String, data: Any, server: Server, timeout: TimeInterval) async throws -> Any {
+        // A run takes a while, and the person may have signed out since it started.
+        guard dependencies.isSignedIn(server) else {
+            throw WatchDeviceReporterError.signedOut
+        }
         guard let registration = dependencies.registrations.registration(for: server.identifier) else {
             throw WatchWebhookClient.WebhookError.registrationGone
         }
@@ -474,7 +501,7 @@ public extension WatchDeviceReporter.Dependencies {
         WatchDeviceReporter.Dependencies(
             settings: WatchUserDefaults.shared,
             registrations: Current.watchDeviceRegistrations,
-            servers: { Current.servers.all },
+            servers: { Current.servers.shownOnWatch },
             hasActiveURL: { server in server.activeURLUsingLastKnownNetworkState() != nil },
             currentSensors: WatchDeviceSensors.current,
             identity: { server in .current(for: server) },

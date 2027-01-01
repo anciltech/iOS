@@ -17,6 +17,10 @@ struct WatchFolderContentView: View {
         viewModel.watchConfig.items.first(where: { $0.type == .folder && $0.id == folderId })
     }
 
+    private var visibleItems: [VisibleMagicItem] {
+        viewModel.visibleItems(inFolder: folderId)
+    }
+
     var body: some View {
         List {
             header
@@ -52,10 +56,15 @@ struct WatchFolderContentView: View {
                         item: editable.item,
                         info: viewModel.info(for: editable.item)
                     ) { item in
-                        viewModel.updateItem(item, info: viewModel.info(for: editable.item))
+                        viewModel.updateItem(
+                            item,
+                            at: editable.index,
+                            inFolder: folderId,
+                            info: viewModel.info(for: editable.item)
+                        )
                         activeSheet = nil
                     } onDelete: {
-                        viewModel.removeItem(editable.item)
+                        viewModel.removeItem(editable.item, at: editable.index, inFolder: folderId)
                         viewModel.saveConfig()
                         activeSheet = nil
                     }
@@ -77,8 +86,8 @@ struct WatchFolderContentView: View {
         // No long-press-to-edit here: a gesture on the row swallows the tap of the `Button` it is built
         // from on watchOS before 26, which left every item unresponsive. Edit mode is entered from the
         // header's pencil button instead.
-        ForEach(Array((folder?.items ?? []).enumerated()), id: \.element.serverUniqueId) { index, item in
-            rowContent(for: item, at: index)
+        ForEach(Array(visibleItems.enumerated()), id: \.element.id) { position, entry in
+            rowContent(for: entry, at: position)
         }
         .onMove(perform: isEditing ? moveItems : nil)
         .onDelete(perform: isEditing ? deleteItems : nil)
@@ -92,7 +101,8 @@ struct WatchFolderContentView: View {
             columns: [GridItem(.adaptive(minimum: 60), spacing: DesignSystem.Spaces.one)],
             spacing: DesignSystem.Spaces.one
         ) {
-            ForEach((folder?.items ?? []).filter { $0.type != .complication }, id: \.serverUniqueId) { item in
+            ForEach(visibleItems.filter { $0.item.type != .complication }) { entry in
+                let item = entry.item
                 if item.type == .area {
                     WatchAreaItemRow(item: item, itemInfo: viewModel.info(for: item), layout: .grid)
                 } else if item.isAssist {
@@ -104,26 +114,27 @@ struct WatchFolderContentView: View {
         }
         .listRowBackground(Color.clear)
         .listRowInsets(EdgeInsets())
-        ForEach((folder?.items ?? []).filter { $0.type == .complication }, id: \.serverUniqueId) { item in
-            WatchComplicationRow(item: item, itemInfo: viewModel.info(for: item))
+        ForEach(visibleItems.filter { $0.item.type == .complication }) { entry in
+            WatchComplicationRow(item: entry.item, itemInfo: viewModel.info(for: entry.item))
         }
     }
 
     @ViewBuilder
-    private func rowContent(for item: MagicItem, at index: Int) -> some View {
+    private func rowContent(for entry: VisibleMagicItem, at position: Int) -> some View {
+        let item = entry.item
         if isEditing {
             VStack(spacing: DesignSystem.Spaces.half) {
                 Button {
-                    activeSheet = .edit(.init(id: item.serverUniqueId, item: item))
+                    activeSheet = .edit(.init(id: item.serverUniqueId, item: item, index: entry.index))
                 } label: {
                     WatchConfigItemRow(item: item, itemInfo: viewModel.info(for: item))
                 }
                 .buttonStyle(.plain)
                 WatchReorderControls(
-                    upDisabled: index == 0,
-                    downDisabled: index == (folder?.items?.count ?? 0) - 1,
-                    onUp: { viewModel.moveItemUpInFolder(folderId: folderId, at: index) },
-                    onDown: { viewModel.moveItemDownInFolder(folderId: folderId, at: index) }
+                    upDisabled: position == 0,
+                    downDisabled: position == visibleItems.count - 1,
+                    onUp: { viewModel.moveItemUpInFolder(folderId: folderId, at: position) },
+                    onDown: { viewModel.moveItemDownInFolder(folderId: folderId, at: position) }
                 )
             }
             .watchConfigRowBackground()
@@ -165,7 +176,7 @@ struct WatchFolderContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             if isEditing {
                 doneButton
-            } else if !(folder?.items?.isEmpty ?? true) {
+            } else if !visibleItems.isEmpty {
                 editButton
             }
         }
@@ -188,10 +199,10 @@ struct WatchFolderContentView: View {
             activeSheet = .add
         } label: {
             Label(L10n.Watch.Config.Add.title, systemSymbol: .plus)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, minHeight: 52)
                 .contentShape(Rectangle())
         }
-        .watchItemRowStyle()
+        .watchHomeItemRowStyle(tint: nil)
     }
 
     private var doneFooterRow: some View {

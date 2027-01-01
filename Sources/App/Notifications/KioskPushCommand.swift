@@ -12,6 +12,7 @@ enum KioskPushCommand: String, CaseIterable {
     case setVolume = "kiosk_set_volume"
     case setScreensaverMode = "kiosk_set_screensaver_mode"
     case setScreensaverBrightness = "kiosk_set_screensaver_brightness"
+    case setKeepScreenOn = "kiosk_set_keep_screen_on"
     case reload = "kiosk_reload"
     case defaultDashboard = "kiosk_default"
 
@@ -29,6 +30,19 @@ enum KioskPushCommand: String, CaseIterable {
         message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    /// Whether this command can run on the current platform. Hardware brightness and system volume
+    /// controls are unavailable in Mac Catalyst.
+    func isSupported(isCatalyst: Bool = Current.isCatalyst) -> Bool {
+        guard isCatalyst else { return true }
+        switch self {
+        case .setBrightness, .setVolume:
+            return false
+        case .showScreensaver, .hideScreensaver, .showCamera, .hideCamera, .setScreensaverMode,
+             .setScreensaverBrightness, .setKeepScreenOn, .reload, .defaultDashboard:
+            return true
+        }
+    }
+
     /// The payload key holding this command's numeric level, for commands that take one.
     var levelKey: String? {
         switch self {
@@ -36,8 +50,8 @@ enum KioskPushCommand: String, CaseIterable {
             return "level"
         case .setVolume:
             return "volume"
-        case .showScreensaver, .hideScreensaver, .showCamera, .hideCamera, .setScreensaverMode, .reload,
-             .defaultDashboard:
+        case .showScreensaver, .hideScreensaver, .showCamera, .hideCamera, .setScreensaverMode, .setKeepScreenOn,
+             .reload, .defaultDashboard:
             return nil
         }
     }
@@ -47,7 +61,17 @@ enum KioskPushCommand: String, CaseIterable {
         case .setScreensaverMode:
             return "mode"
         case .showScreensaver, .hideScreensaver, .showCamera, .hideCamera, .setBrightness, .setVolume,
-             .setScreensaverBrightness, .reload, .defaultDashboard:
+             .setScreensaverBrightness, .setKeepScreenOn, .reload, .defaultDashboard:
+            return nil
+        }
+    }
+
+    var enabledKey: String? {
+        switch self {
+        case .setKeepScreenOn:
+            return "enabled"
+        case .showScreensaver, .hideScreensaver, .showCamera, .hideCamera, .setBrightness, .setVolume,
+             .setScreensaverMode, .setScreensaverBrightness, .reload, .defaultDashboard:
             return nil
         }
     }
@@ -113,6 +137,41 @@ enum KioskPushCommand: String, CaseIterable {
         return nil
     }
 
+    /// The command's on/off value from the payload. Accepts a boolean or the strings `true`/`false`,
+    /// at the top level or under `homeassistant`.
+    func isEnabled(from userInfo: [AnyHashable: Any]?) -> Bool? {
+        guard let enabledKey, let userInfo else { return nil }
+        if let value = Self.boolValue(userInfo[enabledKey]) {
+            return value
+        }
+        if let homeassistant = userInfo["homeassistant"] as? [String: Any],
+           let value = Self.boolValue(homeassistant[enabledKey]) {
+            return value
+        }
+        if let homeassistant = userInfo["homeassistant"] as? [AnyHashable: Any],
+           let value = Self.boolValue(homeassistant[enabledKey]) {
+            return value
+        }
+        return nil
+    }
+
+    private static func boolValue(_ value: Any?) -> Bool? {
+        switch value {
+        case let number as NSNumber:
+            // A JSON boolean arrives as a boolean NSNumber; plain numbers such as `1` are not accepted.
+            guard CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+            return number.boolValue
+        case let string as String:
+            switch string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true": return true
+            case "false": return false
+            default: return nil
+            }
+        default:
+            return nil
+        }
+    }
+
     var localizedString: String {
         switch self {
         case .showScreensaver:
@@ -131,6 +190,8 @@ enum KioskPushCommand: String, CaseIterable {
             return L10n.Kiosk.PushCommand.setScreensaverMode
         case .setScreensaverBrightness:
             return L10n.Kiosk.PushCommand.setScreensaverBrightness
+        case .setKeepScreenOn:
+            return L10n.Kiosk.PushCommand.setKeepScreenOn
         case .reload:
             return L10n.Kiosk.PushCommand.reload
         case .defaultDashboard:
@@ -160,6 +221,8 @@ enum KioskPushCommand: String, CaseIterable {
             return .moonStars
         case .setScreensaverBrightness:
             return .sunMinFill
+        case .setKeepScreenOn:
+            return .lockSlashFill
         case .reload:
             return .arrowClockwise
         case .defaultDashboard:
@@ -199,6 +262,8 @@ enum KioskPushCommand: String, CaseIterable {
             return (.white, .purple)
         case .setScreensaverBrightness:
             return (.white, .indigo)
+        case .setKeepScreenOn:
+            return (.white, .orange)
         case .reload:
             return (.white, .green)
         case .defaultDashboard:

@@ -2,6 +2,7 @@ import CallbackURLKit
 import CoreLocation
 import CoreSpotlight
 import GRDB
+import HADevicePairing
 import HAKit
 import HAKit_Mocks
 @testable import HomeAssistant
@@ -9,6 +10,7 @@ import PromiseKit
 import SafariServices
 @testable import Shared
 import SharedTesting
+import SwiftUI
 import Testing
 import UIKit
 import WebKit
@@ -39,6 +41,8 @@ struct IncomingURLHandlerRoutingTests {
             server: Server,
             request: WebhookRequest
         ) -> Promise<Void> {
+            // The app under the tests updates its sensors when it likes, which no link asked for.
+            guard request.type != "update_sensor_states" else { return .value(()) }
             sentTypes.append(request.type)
             if let sendError {
                 return .init(error: sendError)
@@ -236,6 +240,107 @@ struct IncomingURLHandlerRoutingTests {
             let safari = try #require(harness.coordinator.presentedViewControllers.first as? SFSafariViewController)
             #expect(harness.coordinator.presentedViewControllers.count == 1)
             _ = safari
+        }
+    }
+
+    @Test(arguments: [
+        "https://www.home-assistant.io/get-mobile-app/",
+        "https://www.home-assistant.io/get-mobile-app",
+        "https://home-assistant.io/get-mobile-app/",
+    ])
+    func theGetTheAppLinkOpensTheAppWithoutAnError(link: String) async throws {
+        try await withHarness { harness in
+            let webLink = try #require(URL(string: link))
+            #expect(harness.handler.handle(url: webLink))
+            // Alerts are presented in order, so one for the web link would come before this one.
+            let unknownRoute = try url("not_a_route")
+            #expect(harness.handler.handle(url: unknownRoute))
+            let alert = try await alert(harness, at: 0)
+            #expect(alert.message == L10n.UrlHandler.NoService.message("not_a_route"))
+            #expect(harness.coordinator.presentedViewControllers.count == 1)
+        }
+    }
+
+    @Test func aWebLinkOpenedAsAURLIsRoutedLikeAUserActivity() async throws {
+        try await withHarness { harness in
+            harness.tags.result = try .open(url("settings"))
+            let link = try #require(URL(string: "https://www.home-assistant.io/ios/nfc/?url=homeassistant://settings"))
+            #expect(harness.handler.handle(url: link))
+            #expect(harness.coordinator.showSettingsCalled)
+            #expect(!harness.coordinator.presentedViewControllers.contains { $0 is UIAlertController })
+        }
+    }
+
+    // MARK: - Apple Watch
+
+    private static let appleWatchPage = "https://www.home-assistant.io/get-mobile-app#pair-watch"
+
+    @Test func theCodeOfAWatchIsKeptUntilThereIsAServer() async throws {
+        try await withHarness { harness in
+            Current.servers = FakeServerManager(initial: 0)
+            defer { AppleWatchSignInStore.shared.pendingOffer = nil }
+            let offer = WatchPairingReceiver().offer
+            let handled = try harness.handler.handle(url: #require(offer.url))
+            #expect(handled)
+            #expect(harness.alerts.isEmpty)
+            #expect(harness.coordinator.presentedViewControllers.last is UIHostingController<AppleWatchSignInView>)
+            #expect(AppleWatchSignInStore.shared.pendingOffer == offer)
+            #expect(!LaunchMessagesState.messagesToShow().map(\.id).contains("watchSignIn"))
+
+            Current.servers = FakeServerManager(initial: 1)
+            #expect(LaunchMessagesState.messagesToShow().map(\.id).contains("watchSignIn"))
+        }
+    }
+
+    @Test func aBrokenCodeOfAWatchIsSaid() async throws {
+        try await withHarness { harness in
+            let handled = try harness.handler.handle(url: #require(URL(string: Self.appleWatchPage + "?v=1")))
+            #expect(handled)
+            #expect(harness.alerts.first?.title == L10n.Settings.AppleWatch.SignIn.Error.title)
+        }
+    }
+
+    // MARK: - Apple TV
+
+    private static let appleTVPage = "https://www.home-assistant.io/get-mobile-app#pair-device"
+    private static let appleTVCode = appleTVPage + "?v=1&h=192.168.1.20&p=5000"
+        + "&k=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&s=AgICAgICAgICAgICAgICAg&n=Bedroom"
+
+    @Test func theCodeOfAnAppleTVIsNotTurnedDown() async throws {
+        try await withHarness { harness in
+            let handled = try harness.handler.handle(url: #require(URL(string: Self.appleTVCode)))
+            #expect(handled)
+            #expect(harness.alerts.isEmpty)
+        }
+    }
+
+    /// There is no frontend to wait for while the app is being set up.
+    @Test func theCodeOfAnAppleTVIsTakenWithoutAServer() async throws {
+        try await withHarness { harness in
+            Current.servers = FakeServerManager(initial: 0)
+            let handled = try harness.handler.handle(url: #require(URL(string: Self.appleTVCode)))
+            #expect(handled)
+            #expect(harness.alerts.isEmpty)
+            let presented = harness.coordinator.presentedViewControllers.last
+            #expect(presented is UIHostingController<AppleTVSignInView>)
+        }
+    }
+
+    @Test func aBrokenCodeOfAnAppleTVIsSaid() async throws {
+        try await withHarness { harness in
+            let handled = try harness.handler.handle(url: #require(URL(string: Self.appleTVPage + "?v=1")))
+            #expect(handled)
+            #expect(harness.alerts.first?.message == AppleTVSignInError.invalidCode.errorDescription)
+        }
+    }
+
+    /// The camera hands the link over as a user activity, the app's scanner as text.
+    @Test func theCodeOfAnAppleTVIsReadFromTheCameraToo() async throws {
+        try await withHarness { harness in
+            let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
+            activity.webpageURL = URL(string: Self.appleTVPage + "?v=9")
+            #expect(harness.handler.handle(userActivity: activity))
+            #expect(harness.alerts.first?.message == AppleTVSignInError.updateRequired.errorDescription)
         }
     }
 
@@ -449,7 +554,7 @@ struct IncomingURLHandlerRoutingTests {
 
     @Test func anInvitationWithAFragmentIsAccepted() async throws {
         try await withHarness { harness in
-            let link = try url("invite#url=http%3A%2F%2Fhomeassistant.local%3A8123")
+            let link = try url("invite#url=http%3A%2F%2Fhomeassistant.invalid%3A8123")
             #expect(harness.handler.handle(url: link))
         }
     }
@@ -659,6 +764,24 @@ struct IncomingURLHandlerRoutingTests {
             harness.tags.result = try .open(url("settings"))
             #expect(harness.handler.handle(userActivity: NSUserActivity(activityType: "tag")))
             #expect(harness.coordinator.showSettingsCalled)
+        }
+    }
+
+    /// The handler is made for one link and let go of: it still opens Safari once there is a frontend.
+    @Test func aMyLinkOpensTheWebsiteWhenTheFrontendTurnsOutToBeTheWebOne() async throws {
+        try await withHarness { harness in
+            let url = try #require(URL(string: "https://my.home-assistant.io/redirect/config_energy/"))
+            do {
+                let handler = IncomingURLHandler(coordinator: harness.coordinator)
+                handler.isNativeHomeEnabled = { true }
+                #expect(handler.handle(url: url))
+            }
+            #expect(harness.coordinator.presentedViewControllers.isEmpty)
+
+            let opened = await waitUntil {
+                harness.coordinator.presentedViewControllers.contains { $0 is SFSafariViewController }
+            }
+            #expect(opened)
         }
     }
 
@@ -952,6 +1075,347 @@ struct IncomingURLHandlerRoutingTests {
             try tap(confirms ? L10n.yesLabel : L10n.cancelLabel, in: confirm)
             let expectation37 = await settle(promise) == .fulfilled
             #expect(expectation37)
+        }
+    }
+
+    // MARK: - More home screen shortcuts
+
+    @Test func theSettingsShortcutOpensTheSettingsWindow() async throws {
+        try await withHarness { harness in
+            let spy = SpySceneSessionActivator()
+            spy.connectedScenes = []
+            let previousApplication = Current.sceneManager.application
+            Current.sceneManager.application = { spy }
+            defer { Current.sceneManager.application = previousApplication }
+            let item = UIApplicationShortcutItem(
+                type: HAApplicationShortcutItem.openSettings.rawValue,
+                localizedTitle: "Settings"
+            )
+
+            let outcome = await settle(harness.handler.handle(shortcutItem: item))
+
+            #expect(outcome == .fulfilled)
+            #expect(spy.requests.map(\.userActivity?.activityType) == [SceneActivity.settings.activityIdentifier])
+        }
+    }
+
+    /// With the Mac set to open Home Assistant in the browser, the empty main window is closed as Settings
+    /// opens on its own.
+    @Test func onAMacUsingTheBrowserTheSettingsShortcutClosesTheEmptyWindow() async throws {
+        try await withHarness { harness in
+            let spy = SpySceneSessionActivator()
+            let previousApplication = Current.sceneManager.application
+            let previousIsCatalyst = Current.isCatalyst
+            let previousNativeOnly = Current.settingsStore.macNativeFeaturesOnly
+            Current.sceneManager.application = { spy }
+            Current.isCatalyst = true
+            Current.settingsStore.macNativeFeaturesOnly = true
+            defer {
+                Current.sceneManager.application = previousApplication
+                Current.isCatalyst = previousIsCatalyst
+                Current.settingsStore.macNativeFeaturesOnly = previousNativeOnly
+            }
+            let windowScenes = spy.connectedScenes.filter { $0 is UIWindowScene }
+            try #require(!windowScenes.isEmpty)
+            let item = UIApplicationShortcutItem(
+                type: HAApplicationShortcutItem.openSettings.rawValue,
+                localizedTitle: "Settings"
+            )
+
+            let outcome = await settle(harness.handler.handle(shortcutItem: item))
+
+            #expect(outcome == .fulfilled)
+            #expect(
+                Set(spy.destroyedSessions.map(\.persistentIdentifier))
+                    == Set(windowScenes.map(\.session.persistentIdentifier))
+            )
+            #expect(spy.requests.map(\.userActivity?.activityType) == [SceneActivity.settings.activityIdentifier])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func anAppIconShortcutForAServerWithoutAnAddressIsRejected(runsMainAction: Bool) async throws {
+        try await withHarness { harness in
+            var info = ServerInfo.fake()
+            info.connection.set(address: nil, for: .external)
+            let offline = harness.servers.add(identifier: .init(rawValue: "offline"), serverInfo: info)
+            let item = MagicItem(
+                id: runsMainAction ? "button.doorbell" : "light.kitchen",
+                serverId: offline.identifier.rawValue,
+                type: .entity,
+                action: runsMainAction ? .mainAction : .toggle
+            )
+            try store([item])
+
+            let outcome = await settle(harness.handler.handle(shortcutItem: shortcutItem(for: item)))
+
+            #expect(outcome == .rejected)
+            #expect(harness.connection.pendingRequests.isEmpty)
+        }
+    }
+
+    @Test func anAssistAppIconShortcutTakesOverTheScreenForAssist() async throws {
+        try await withHarness { harness in
+            // Stop at clearing the screen: Assist itself would present over the scene's web view.
+            harness.coordinator.completesPresentedContentDismissal = false
+            let item = MagicItem(
+                id: "light.kitchen",
+                serverId: harness.serverId,
+                type: .entity,
+                action: .assist(harness.serverId, "pipeline", false)
+            )
+            try store([item])
+
+            let outcome = await settle(harness.handler.handle(shortcutItem: shortcutItem(for: item)))
+
+            #expect(outcome == .fulfilled)
+            let cleared = await waitUntil { harness.coordinator.dismissPresentedContentCallCount == 1 }
+            #expect(cleared)
+        }
+    }
+
+    @Test func anEntityAppIconShortcutWithoutAnActionOpensTheEntity() async throws {
+        try await withHarness { harness in
+            let item = MagicItem(id: "sensor.temperature", serverId: harness.serverId, type: .entity)
+            try store([item])
+
+            let outcome = await settle(harness.handler.handle(shortcutItem: shortcutItem(for: item)))
+
+            #expect(outcome == .fulfilled)
+            let opened = try #require(harness.coordinator.openedDeeplinks.first)
+            #expect(opened.urlString.contains("sensor.temperature"))
+        }
+    }
+
+    @Test func anAreaAppIconShortcutOnlyRefreshes() async throws {
+        try await withHarness { harness in
+            let item = MagicItem(id: "kitchen", serverId: harness.serverId, type: .area)
+            try store([item])
+
+            let outcome = await settle(harness.handler.handle(shortcutItem: shortcutItem(for: item)))
+
+            #expect(outcome == .fulfilled)
+            #expect(harness.coordinator.openedDeeplinks.isEmpty)
+            #expect(harness.connection.pendingRequests.isEmpty)
+        }
+    }
+
+    @Test func anAppIconShortcutTurningALightOnCallsTheService() async throws {
+        try await withHarness { harness in
+            let item = MagicItem(id: "light.kitchen", serverId: harness.serverId, type: .entity, action: .turnOn)
+            try store([item])
+            let promise = harness.handler.handle(shortcutItem: shortcutItem(for: item))
+
+            let sent = await waitUntil { !harness.connection.pendingRequests.isEmpty }
+            #expect(sent)
+            let request = try #require(harness.connection.pendingRequests.first)
+            #expect(request.request.data["domain"] as? String == "light")
+            #expect(request.request.data["service"] as? String == "turn_on")
+            request.completion(.success(.empty))
+            let outcome = await settle(promise)
+            #expect(outcome == .fulfilled)
+        }
+    }
+
+    @Test func aConfirmedAppIconShortcutThatFailsIsRejected() async throws {
+        try await withHarness { harness in
+            let item = MagicItem(
+                id: "light.kitchen",
+                serverId: harness.serverId,
+                type: .entity,
+                customization: .init(requiresConfirmation: true),
+                action: .runScript("unknown", "script.morning"),
+                displayText: "Kitchen"
+            )
+            try store([item])
+            let promise = harness.handler.handle(shortcutItem: shortcutItem(for: item))
+
+            let confirm = try await alert(harness, at: 0)
+            try tap(L10n.yesLabel, in: confirm)
+
+            let outcome = await settle(promise)
+            #expect(outcome == .rejected)
+        }
+    }
+
+    @Test func aToggleAppIconShortcutThatFailsIsRejected() async throws {
+        try await withHarness { harness in
+            let item = MagicItem(id: "light.kitchen", serverId: harness.serverId, type: .entity, action: .toggle)
+            try store([item])
+            let promise = harness.handler.handle(shortcutItem: shortcutItem(for: item))
+
+            var answered = 0
+            let deadline = Date().addingTimeInterval(10)
+            while promise.isPending, Date() < deadline {
+                let pending = harness.connection.pendingRequests
+                if pending.count > answered {
+                    for request in pending[answered...] {
+                        request.completion(.failure(.internal(debugDescription: "offline")))
+                    }
+                    answered = pending.count
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+
+            let outcome = await settle(promise)
+            #expect(outcome == .rejected)
+            #expect(answered >= 1)
+        }
+    }
+
+    @Test func aKnownScriptAppIconShortcutConfirmsOnTheWindow() async throws {
+        try await withHarness { harness in
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+            harness.coordinator.window = window
+            let serverId = harness.serverId
+            let item = MagicItem(id: "script.morning", serverId: serverId, type: .script)
+            try await Current.database().write { db in
+                try HAAppEntity(
+                    id: ServerEntity.uniqueId(serverId: serverId, entityId: "script.morning"),
+                    entityId: "script.morning",
+                    serverId: serverId,
+                    domain: "script",
+                    name: "Morning",
+                    icon: nil,
+                    rawDeviceClass: nil
+                ).insert(db)
+            }
+            try store([item])
+            let promise = harness.handler.handle(shortcutItem: shortcutItem(for: item))
+
+            let sent = await waitUntil { !harness.connection.pendingRequests.isEmpty }
+            #expect(sent)
+            let confirmed = await waitUntil { !window.subviews.isEmpty }
+            #expect(confirmed)
+            try #require(harness.connection.pendingRequests.first).completion(.success(.empty))
+            let outcome = await settle(promise)
+            #expect(outcome == .fulfilled)
+            window.subviews.forEach { $0.removeFromSuperview() }
+        }
+    }
+
+    // MARK: - Sending the location to the servers
+
+    @Test func theSendLocationShortcutSubmitsTheLocationToTheServer() async throws {
+        try await withHarness { harness in
+            Current.location.oneShotLocation = { _, _ in .value(CLLocation(latitude: 1, longitude: 2)) }
+            let item = UIApplicationShortcutItem(
+                type: HAApplicationShortcutItem.sendLocation.rawValue,
+                localizedTitle: "Send location"
+            )
+
+            let outcome = await settle(harness.handler.handle(shortcutItem: item))
+
+            #expect(outcome == .fulfilled)
+            #expect(harness.webhooks.sentTypes.first == "update_location")
+        }
+    }
+
+    @Test func aConfirmedSendLocationLinkSubmitsTheLocationToTheServer() async throws {
+        try await withHarness { harness in
+            Current.location.oneShotLocation = { _, _ in .value(CLLocation(latitude: 1, longitude: 2)) }
+            let handled = try harness.handler.handle(url: url("send_location/"))
+            #expect(handled)
+
+            let confirm = try await alert(harness, at: 0)
+            try tap(L10n.yesLabel, in: confirm)
+
+            let result = try await alert(harness, at: 1)
+            #expect(result.title == L10n.UrlHandler.SendLocation.Success.title)
+            #expect(harness.webhooks.sentTypes.first == "update_location")
+        }
+    }
+
+    @Test func aConfirmedXCallbackSendLocationSubmitsTheLocationToTheServer() async throws {
+        try await withHarness { harness in
+            Current.location.oneShotLocation = { _, _ in .value(CLLocation(latitude: 1, longitude: 2)) }
+            let recorder = CallbackRecorder()
+            try perform("send_location", parameters: [:], recorder: recorder)
+            let confirm = try await alert(harness, at: 0)
+            try tap(L10n.yesLabel, in: confirm)
+
+            let answered = await waitUntil { recorder.result.successes.count == 1 }
+            #expect(answered)
+            #expect(harness.webhooks.sentTypes.first == "update_location")
+        }
+    }
+
+    @Test func anAppIconShortcutWhoseActionFailsIsRejected() async throws {
+        try await withHarness { harness in
+            let item = MagicItem(
+                id: "light.kitchen",
+                serverId: harness.serverId,
+                type: .entity,
+                action: .performAction(harness.serverId, "light.turn_on", "{}")
+            )
+            try store([item])
+            let promise = harness.handler.handle(shortcutItem: shortcutItem(for: item))
+
+            let sent = await waitUntil { !harness.connection.pendingRequests.isEmpty }
+            #expect(sent)
+            try #require(harness.connection.pendingRequests.first)
+                .completion(.failure(.internal(debugDescription: "failed")))
+
+            let outcome = await settle(promise)
+            #expect(outcome == .rejected)
+        }
+    }
+
+    // MARK: - Tag approval
+
+    @Test(arguments: [false, true])
+    func approvingATagFiresIt(always: Bool) async throws {
+        try await withHarness { harness in
+            harness.tags.result = .requiresApproval(tag: "front-door", type: .generic)
+            #expect(harness.handler.handle(userActivity: NSUserActivity(activityType: "tag")))
+            let shown = await waitUntil { !harness.coordinator.presentedViewControllers.isEmpty }
+            #expect(shown)
+            let approval = try #require(harness.coordinator.presentedViewControllers.first)
+            let driver = SwiftUIScreenDriver(controller: approval)
+            defer { driver.close() }
+            let asked = await driver.waitUntil { driver.presented != nil }
+            #expect(asked)
+
+            let tapped = await driver.tapButton(
+                titled: always ? L10n.Nfc.TagApproval.allowAlways : L10n.Nfc.TagApproval.allowOnce
+            )
+
+            #expect(tapped)
+            #expect(harness.tags.firedTags == ["front-door"])
+            #expect(AllowedTag.contains("front-door") == always)
+        }
+    }
+
+    // MARK: - Custom widgets
+
+    @Test func theCreateWidgetLinkOpensTheWidgetListOverTheFrontend() async throws {
+        try await withHarness { harness in
+            // A frontend of the test's own, on screen, for the list to be presented over.
+            let previous = try #require(Current.sceneManager.webViewControllerPromise.value)
+            let server = Server.fake { info in
+                info.connection.set(address: URL(string: "http://127.0.0.1:9"), for: .external)
+            }
+            let frontend = WebViewController(server: server)
+            frontend.setValue(UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 844)), forKey: "view")
+            frontend.webView = LoadRecordingWebView()
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            window.rootViewController = frontend
+            window.isHidden = false
+            Current.sceneManager.setWebViewController(frontend)
+            defer {
+                frontend.dismiss(animated: false)
+                window.isHidden = true
+                window.rootViewController = nil
+                Current.sceneManager.setWebViewController(previous)
+            }
+
+            let handled = try harness.handler.handle(url: url("createcustomwidget"))
+
+            #expect(handled)
+            let presented = await waitUntil { frontend.presentedViewController != nil }
+            #expect(presented)
+            #expect(harness.coordinator.dismissPresentedContentCallCount == 1)
+            #expect(frontend.presentedViewController is UIHostingController<AnyView>)
         }
     }
 }

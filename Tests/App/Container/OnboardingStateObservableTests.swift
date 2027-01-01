@@ -1,7 +1,9 @@
+import GRDB
 import HAKit_Mocks
 @testable import HomeAssistant
 import PromiseKit
 @testable import Shared
+import SharedTesting
 import UIKit
 import XCTest
 
@@ -136,6 +138,38 @@ final class OnboardingStateObservableTests: XCTestCase {
             XCTAssertEqual(state.screen, .webView(server, initialPath: nil))
         }
         return probe
+    }
+
+    // MARK: - Recovered servers
+
+    func testAPendingMirrorRestoreLaunchesIntoTheImport() throws {
+        let servers = try XCTUnwrap(Current.servers as? FakeServerManager)
+        servers.isMirrorRestorePending = true
+
+        let state = OnboardingStateObservable()
+
+        XCTAssertEqual(state.screen, .recoveredServerImport)
+    }
+
+    func testAServerRecoveredWithoutCredentialsLaunchesIntoItsReauthentication() {
+        for server in [firstServer, secondServer] {
+            server?.update { $0.token = ServerInfo.mirrorPlaceholderToken }
+        }
+
+        let state = OnboardingStateObservable()
+
+        XCTAssertEqual(state.screen, .recoveredServerReauth(firstServer))
+    }
+
+    func testPickingARecoveredServerAsksForItsCredentialsOnlyWhenItHasNone() {
+        let state = OnboardingStateObservable()
+        secondServer.update { $0.token = ServerInfo.mirrorPlaceholderToken }
+
+        state.handleRecoveredServerSelection(secondServer)
+        XCTAssertEqual(state.screen, .recoveredServerReauth(secondServer))
+
+        state.handleRecoveredServerSelection(firstServer)
+        XCTAssertEqual(state.screen, .webView(firstServer, initialPath: nil))
     }
 
     func testRecoveredServerReauthAsksForACertificateWhenTheServerRequiresOne() {
@@ -274,6 +308,40 @@ final class OnboardingStateObservableTests: XCTestCase {
 
         // No server means nobody whose preference to follow, so nothing is overridden.
         XCTAssertEqual(themeMode.mode(for: firstServer), .automatic)
+    }
+
+    func testSameServerKioskTargetCallsPerWindowDashboardCallback() throws {
+        let database = try SettingsTestDatabase.make()
+        let previousDatabase = Current.database
+        let previousKiosk = Current.kiosk
+        Current.database = { database }
+        let kiosk = KioskModeManager()
+        Current.kiosk = kiosk
+        defer {
+            Current.kiosk = previousKiosk
+            Current.database = previousDatabase
+        }
+
+        let state = OnboardingStateObservable()
+        state.showWebView(for: firstServer)
+        var appliedCount = 0
+        state.onApplyKioskDashboard = {
+            appliedCount += 1
+        }
+
+        try database.write { db in
+            var settings = KioskSettings()
+            settings.enabled = true
+            settings.serverId = firstServer.identifier.rawValue
+            settings.dashboard = "/lovelace/kiosk"
+            try settings.insert(db, onConflict: .replace)
+        }
+
+        let deadline = Date().addingTimeInterval(5)
+        while appliedCount == 0, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(appliedCount, 1)
     }
 
     /// A real observer on a scratch defaults suite, reporting to an applier that styles no windows.

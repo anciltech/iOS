@@ -80,9 +80,11 @@ final class CarPlayConfigurationViewModel: ObservableObject {
     }
 
     /// CarPlay folders can't contain other folders; strip any stray nested folders coming from
-    /// older/corrupt data so the configuration UI and the in-car rendering agree.
+    /// older/corrupt data so the configuration UI and the in-car rendering agree. The same goes for
+    /// tabs this build doesn't show.
     private func sanitized(_ config: CarPlayConfig) -> CarPlayConfig {
         var config = config
+        config.tabs = config.availableTabs
         config.quickAccessItems = config.quickAccessItems.map(Self.strippingNestedFolders)
         config.tabFolders = config.tabFolders?.map(Self.strippingNestedFolders)
         return config
@@ -173,11 +175,9 @@ final class CarPlayConfigurationViewModel: ObservableObject {
         config.quickAccessItems.append(item)
     }
 
-    func updateItem(_ item: MagicItem) {
-        if let indexToUpdate = config.quickAccessItems
-            .firstIndex(where: { $0.isSameStoredItem(as: item) }) {
-            config.quickAccessItems.remove(at: indexToUpdate)
-            config.quickAccessItems.insert(item, at: indexToUpdate)
+    func updateItem(_ item: MagicItem, at index: Int? = nil) {
+        if let indexToUpdate = config.quickAccessItems.storedIndex(of: item, preferring: index) {
+            config.quickAccessItems[indexToUpdate] = item
         }
     }
 
@@ -247,11 +247,10 @@ final class CarPlayConfigurationViewModel: ObservableObject {
         }
     }
 
-    func updateItemInFolder(folderId: String, item: MagicItem) {
+    func updateItemInFolder(folderId: String, item: MagicItem, at index: Int? = nil) {
         mutateFolder(withId: folderId) { folder in
             var folderItems = folder.items ?? []
-            if let itemIndex = folderItems
-                .firstIndex(where: { $0.isSameStoredItem(as: item) }) {
+            if let itemIndex = folderItems.storedIndex(of: item, preferring: index) {
                 folderItems[itemIndex] = item
                 folder.items = folderItems
             }

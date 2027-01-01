@@ -97,6 +97,51 @@ struct WidgetTileRenderingTests {
         }
     }
 
+    /// Inside a reloadable widget the control flips the toggle around it, anywhere else it runs the
+    /// reload itself, and it draws the same either way.
+    @available(iOS 17, *)
+    @Test @MainActor func theReloadControlDrawsTheSameInAndOutsideAReloadableWidget() throws {
+        let button = WidgetReloadButton(intent: WidgetRefreshAppIntent(kind: .custom)) {
+            WidgetRefreshLabel(date: Date(timeIntervalSince1970: 0))
+        }
+
+        let alone = try #require(ImageRenderer(content: button).uiImage?.pngData())
+        let inToggle = try #require(
+            ImageRenderer(content: button.environment(\.widgetReloadTrigger, .constant(false))).uiImage?.pngData()
+        )
+        #expect(alone == inToggle)
+    }
+
+    /// Every widget with a reload control draws as a reloadable one, and the ones without anything to
+    /// reload draw as they are.
+    @available(iOS 17, *)
+    @Test @MainActor func widgetsWithAReloadControlDraw() {
+        for entry in [WidgetEnergyEntry(isConfigured: true), WidgetEnergyEntry(isConfigured: true, cost: 1)] {
+            render(WidgetEnergyView(entry: entry).environment(\.widgetFamily, .systemSmall))
+            render(WidgetEnergyView(entry: entry).environment(\.widgetFamily, .systemMedium))
+        }
+        for calendarCount in [0, 1] {
+            render(WidgetCalendarView(
+                referenceDate: Date(timeIntervalSince1970: 0),
+                events: [],
+                calendarCount: calendarCount,
+                showsCalendarName: false,
+                calendar: .current,
+                serverId: "s"
+            ))
+        }
+        for isEmpty in [false, true] {
+            render(WidgetTodoListView(serverId: "s", listId: "todo.a", title: "List", items: [], isEmpty: isEmpty))
+        }
+    }
+
+    /// The widget a reload was asked for is the one that is reloaded.
+    @available(iOS 17, *)
+    @Test func theRefreshIntentKeepsItsWidgetKind() {
+        #expect(WidgetRefreshAppIntent(kind: .entities).widgetKind == WidgetsKind.entities.rawValue)
+        #expect(WidgetRefreshAppIntent().widgetKind == nil)
+    }
+
     // MARK: - Custom widget models
 
     /// A stored widget's tiles take their colors and names from the item's customization and info;
@@ -166,6 +211,38 @@ struct WidgetTileRenderingTests {
         _ = WidgetTodoList().body
         _ = WidgetEnergy().body
         _ = WidgetEntities().body
+    }
+
+    @available(iOS 17, *)
+    @Test @MainActor func customWidgetTilesForTheSameEntityStayApart() {
+        let lock = MagicItem(id: "lock.front_door", serverId: "s", type: .entity)
+        var unlock = lock
+        unlock.displayText = "Unlock"
+        unlock.action = .turnOff
+        var locking = lock
+        locking.displayText = "Lock"
+        locking.action = .turnOn
+        var widget = CustomWidget(id: "w", name: "W", items: [lock, unlock, locking])
+        let custom = WidgetCustom()
+
+        let models = custom.modelsForWidget(
+            widget,
+            infoProvider: MockMagicItemProvider(),
+            states: [:],
+            showStates: false
+        )
+        #expect(models.map(\.id) == ["s-lock.front_door", "s-lock.front_door#2", "s-lock.front_door#3"])
+        #expect(models.map(\.title) == ["Cba", "Unlock", "Lock"])
+        #expect(models[1].iconInteractionType != models[2].iconInteractionType)
+
+        widget.itemsStates = ["s-lock.front_door#3": .pendingConfirmation]
+        let confirming = custom.modelsForWidget(
+            widget,
+            infoProvider: MockMagicItemProvider(),
+            states: [:],
+            showStates: false
+        )
+        #expect(confirming.map(\.showConfirmation) == [false, false, true])
     }
 
     @available(iOS 18, *)

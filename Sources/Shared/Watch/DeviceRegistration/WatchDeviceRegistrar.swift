@@ -69,13 +69,14 @@ public enum WatchDeviceRegistrar {
             throw RegistrationError.unmappableResponse
         }
 
-        return WatchDeviceRegistration(
+        var registration = WatchDeviceRegistration(
             webhookID: response.WebhookID,
             webhookSecret: response.WebhookSecret,
             cloudhookURL: response.CloudhookURL,
-            registeredAt: registeredAt,
-            deviceName: identity.deviceName
+            registeredAt: registeredAt
         )
+        registration.recordDevice(of: identity)
+        return registration
     }
 
     /// How many names to try when the server already has a device with the name: the plain one, then numbered.
@@ -127,7 +128,10 @@ public enum WatchDeviceRegistrar {
             } catch let HomeAssistantRESTError.unacceptableStatus(code, _) where code == 404 {
                 throw HomeAssistantAPI.APIError.mobileAppComponentNotLoaded
             } catch where isNameTaken(error) && attempt < maximumNameAttempts {
-                Current.Log.info("\"\(attempted.deviceName)\" is taken on \(server.info.name); trying the next number")
+                Current.Log.info(
+                    "\"\(LogRedaction.redact(attempted.deviceName, as: .deviceName))\" is taken on " +
+                        "\(server.info.name); trying the next number"
+                )
             }
         }
         preconditionFailure("every attempt either returned or threw")

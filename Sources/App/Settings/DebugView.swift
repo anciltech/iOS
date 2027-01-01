@@ -14,6 +14,7 @@ struct DebugView: View {
     @State private var logsShare: ShareWrapper?
     @State private var logsURL: URL?
     @State private var tapsOnCasitaLogo = 0
+    @State private var tapsOnGlassButton = 0
     @State private var showDeleteKeychainAlert = false
     @State private var deleteKeychainConfirmationText = ""
     @State private var deleteKeychainErrorMessage: String?
@@ -39,6 +40,20 @@ struct DebugView: View {
     @State private var showWatchSyncError = false
 
     private static let resetAppToastID = "debug-reset-app"
+
+    /// Wipes the app's local data while resetting the app. Tests swap it so a reset leaves the test
+    /// host's own data alone.
+    var clearLocalData: () -> Void = {
+        resetStores()
+        setDefaults()
+    }
+
+    /// Starts a new push registration while resetting the app, in place of `resetPushID()`. Tests set
+    /// it to stay off Firebase.
+    var resetPushRegistration: (() async -> Void)?
+
+    /// How long a reset waits, once a server's token is revoked, before disconnecting from it.
+    var serverDisconnectDelay = 13
 
     private static let deleteKeychainDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -156,6 +171,8 @@ struct DebugView: View {
                         )
                     }
                 }
+                // One archive at a time: a second tap would build another and share it over the first.
+                .disabled(loadingLogs)
             }
         }
         .shareSheet(item: $logsShare) {
@@ -194,17 +211,12 @@ struct DebugView: View {
     }
 
     private func exportLogs() {
-        guard let url = Current.Log.archiveURL() else {
-            Current.Log.error("Logs archive URL not available")
-            return
-        }
-
-        logsURL = url
-        if Current.isCatalyst {
-            URLOpener.shared.open(url, options: [:], completionHandler: nil)
-        } else {
+        loadingLogs = true
+        Task {
+            let share = await LogsExporter.export()
             loadingLogs = false
-            logsShare = ShareWrapper(url: url)
+            logsURL = share?.items.first as? URL
+            logsShare = share
         }
     }
 
@@ -350,6 +362,20 @@ struct DebugView: View {
         )
     }
 
+    static var holdPrivateWebRTCCandidatesBinding: Binding<Bool> {
+        .init(
+            get: { Current.settingsStore.holdPrivateWebRTCCandidates },
+            set: { Current.settingsStore.holdPrivateWebRTCCandidates = $0 }
+        )
+    }
+
+    static var showCameraStreamTypeBadgeBinding: Binding<Bool> {
+        .init(
+            get: { Current.settingsStore.showCameraStreamTypeBadge },
+            set: { Current.settingsStore.showCameraStreamTypeBadge = $0 }
+        )
+    }
+
     static let regionEnterMaximumFuzzDistanceOptions: [CLLocationDistance] = [50, 100, 250, 500, 1000, 2000]
 
     static var regionEnterMaximumFuzzDistanceBinding: Binding<CLLocationDistance> {
@@ -367,10 +393,19 @@ struct DebugView: View {
         ForEach(regionEnterMaximumFuzzDistanceOptions, id: \.self, content: regionEnterMaximumFuzzDistanceRow)
     }
 
+    private func handleComponentTap(_ component: DesignSystemComponent) {
+        guard component == .glassButton else { return }
+        tapsOnGlassButton += 1
+        if tapsOnGlassButton == 10 {
+            tapsOnGlassButton = 0
+            AppLabsFeature.toggleNativeHomeVisibility()
+        }
+    }
+
     var developerSection: some View {
         Section {
             NavigationLink {
-                ComponentsLibraryView()
+                ComponentsLibraryView(onButtonTap: handleComponentTap)
             } label: {
                 linkContent(
                     image: .init(systemSymbol: .paintpalette),
@@ -546,6 +581,14 @@ struct DebugView: View {
                 Text(L10n.Settings.Debugging.NotifyLocalPushStateChanges.title)
             }
 
+            Toggle(isOn: Self.holdPrivateWebRTCCandidatesBinding) {
+                Text(L10n.Settings.Debugging.HoldPrivateWebrtcCandidates.title)
+            }
+
+            Toggle(isOn: Self.showCameraStreamTypeBadgeBinding) {
+                Text(L10n.Settings.Debugging.ShowCameraStreamTypeBadge.title)
+            }
+
             Picker(
                 L10n.Settings.Debugging.RegionEnterMaximumFuzzDistance.title,
                 selection: Self.regionEnterMaximumFuzzDistanceBinding,
@@ -574,10 +617,28 @@ struct DebugView: View {
             }
             .pickerStyle(.menu)
 
+            // Last, so the rows above keep their places.
+            Button {
+                simulateSecurityAlert()
+            } label: {
+                linkContent(
+                    image: .init(systemSymbol: .exclamationmarkTriangle),
+                    title: L10n.Settings.Developer.SimulateSecurityAlert.title
+                )
+            }
         } header: {
             Text(verbatim: L10n.Settings.Developer.header)
         } footer: {
             Text(verbatim: L10n.Settings.Developer.footer)
+        }
+    }
+
+    /// Shows a sample security alert the way a real one shows at launch, over the frontend.
+    func simulateSecurityAlert() {
+        let alert = ServerAlert.simulated(message: L10n.Settings.Developer.SimulateSecurityAlert.message)
+        dismissSettings()
+        Current.sceneManager.appCoordinator.done { coordinator in
+            coordinator.show(alert: alert)
         }
     }
 
@@ -679,7 +740,7 @@ struct DebugView: View {
             resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.revokingToken(api.server.info.name)
             await revokeToken(api: api)
             resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.disconnecting(api.server.info.name)
-            await wait(seconds: 13)
+            await wait(seconds: serverDisconnectDelay)
             api.connection.disconnect()
         }
         resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.removingServers
@@ -689,10 +750,9 @@ struct DebugView: View {
         }
         Current.resetAPICache(for: removedServerIdentifiers)
         resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.clearingDatabases
-        resetStores()
-        setDefaults()
+        clearLocalData()
         resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.resettingPushRegistration
-        await resetPushID()
+        await (resetPushRegistration ?? resetPushID)()
         resetAppToastMessage = L10n.Settings.Debugging.ResetApp.Toast.finishing
         await minimumToastDuration
         toastProgressTask.cancel()

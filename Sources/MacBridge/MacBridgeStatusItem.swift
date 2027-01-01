@@ -138,20 +138,15 @@ class MacBridgeStatusItemCallbackInfoImpl: MacBridgeStatusItemCallbackInfo {
     }
 
     var isActive: Bool {
-        normalAppWindows.contains { window in
+        // A window that another app covers stays visible, so a click on the status item
+        // after Cmd-Tab must bring it to the front, not hide it.
+        NSApp.isActive && NSApp.normalAppWindows.contains { window in
             window.isVisible && !window.isMiniaturized
         }
     }
 
     var hasWindows: Bool {
-        !normalAppWindows.isEmpty
-    }
-
-    private var normalAppWindows: [NSWindow] {
-        NSApp.windows.filter { window in
-            window.level == .normal &&
-                window.canBecomeKey
-        }
+        !NSApp.normalAppWindows.isEmpty
     }
 
     func activate() {
@@ -172,7 +167,7 @@ class MacBridgeStatusItemCallbackInfoImpl: MacBridgeStatusItemCallbackInfo {
     private func showAppWindows() {
         NSApp.unhide(sender)
 
-        for window in normalAppWindows {
+        for window in NSApp.normalAppWindows {
             if window.isMiniaturized {
                 window.deminiaturize(sender)
             }

@@ -103,13 +103,11 @@ public enum AppConstants {
         return removeBundleSuffix
     }
 
+    /// The scheme the build answers to, which is its own (`ENV_URL_HANDLER`) whatever configuration it
+    /// runs in: a debug build running the end-to-end tests as the release client is still only opened
+    /// by the system for the scheme it registered.
     public static var deeplinkURL: URL {
-        switch Current.appConfiguration {
-        case .debug:
-            return URL(string: "homeassistant-dev://")!
-        default:
-            return URL(string: "homeassistant://")!
-        }
+        URL(string: Current.isDebug ? "homeassistant-dev://" : "homeassistant://")!
     }
 
     /// Every scheme the app answers to — the release one and the debug build's. A URL carrying one
@@ -502,11 +500,12 @@ public extension Version {
     static let canSendDeviceID: Version = .init(minor: 104)
     static let pedometerIconsAvailable: Version = .init(minor: 105)
     static let tagWebhookAvailable: Version = .init(minor: 114, prerelease: "b5")
-    static let mobileAppConfig: Version = .init(minor: 115, prerelease: "any0")
     static let localPushConfirm: Version = .init(major: 2021, minor: 10, prerelease: "any0")
     static let externalBusCommandRestart: Version = .init(major: 2021, minor: 12, prerelease: "b6")
     static let updateLocationGPSOptional: Version = .init(major: 2022, minor: 2, prerelease: "any0")
     static let conversationWebhook: Version = .init(major: 2023, minor: 2, prerelease: "any0")
+    /// Core's `register_sensor` accepts `null` for device class, unit, state class and entity category from 2023.2.
+    static let registerSensorAcceptsNullMetadata: Version = .init(major: 2023, minor: 2, prerelease: "any0")
     static let externalBusCommandSidebar: Version = .init(major: 2023, minor: 4, prerelease: "b3")
     /// render_template accepts `report_errors`, so template errors arrive as subscription events
     /// instead of being logged only server-side.

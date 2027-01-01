@@ -3,6 +3,8 @@ import Foundation
 public enum GRDBDatabaseTable: String {
     case HAAppEntity = "hAAppEntity"
     case watchConfig
+    // What the watch app does with each server; written by the iPhone, mirrored to the watch
+    case watchServerSettings
     case assistPipelines
     case carPlayConfig
     case macToolbarConfig
@@ -31,6 +33,7 @@ public enum GRDBDatabaseTable: String {
     // Modern watch complications built from an entity or a custom template; rendered by the watch.
     case watchComplicationConfig
     case appZone
+    // Obsolete: notification categories were removed. Kept only so `deleteOldTables` can drop it.
     case notificationCategory
     case locationHistory
     case locationError
@@ -73,8 +76,14 @@ public enum DatabaseTables {
         case assist
         case items
         case layout
-        case hideAreas
         case lastModified
+    }
+
+    /// What the watch app does with each server.
+    public enum WatchServerSettings: String, CaseIterable {
+        case serverId
+        case isShown
+        case showsHome
     }
 
     // Assist pipelines
@@ -327,19 +336,6 @@ public enum DatabaseTables {
         case beaconMinor
         case ssidTrigger
         case ssidFilter
-    }
-
-    public enum NotificationCategory: String, CaseIterable {
-        case identifier
-        case serverIdentifier
-        case name
-        case isServerControlled
-        case hiddenPreviewsBodyPlaceholder
-        case categorySummaryFormat
-        case sendDismissActions
-        case hiddenPreviewsShowTitle
-        case hiddenPreviewsShowSubtitle
-        case actions
     }
 
     public enum LocationHistory: String, CaseIterable {

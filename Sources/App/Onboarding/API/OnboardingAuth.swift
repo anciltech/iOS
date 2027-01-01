@@ -21,8 +21,8 @@ class OnboardingAuth {
         OnboardingAuthStepDeviceNaming.self,
         OnboardingAuthStepConfig.self,
         OnboardingAuthStepServerIdentity.self,
+        OnboardingAuthStepServerURLsClientCertificate.self,
         OnboardingAuthStepSensors.self,
-        OnboardingAuthStepModels.self,
         OnboardingAuthStepRegister.self,
         OnboardingAuthStepNotify.self,
     ]
@@ -255,12 +255,18 @@ class OnboardingAuth {
         guard let adoptedBase = resolvedURL?.sameHostRedirectBaseURL(from: attemptedURL) else {
             if let resolvedBase = resolvedURL?.serverBaseURL(), !resolvedBase.baseIsEqual(to: attemptedBase) {
                 // Different host, or an https->http downgrade we won't follow.
-                Current.Log.warning("Not adopting auth redirect to \(resolvedBase); keeping \(attemptedBase)")
+                Current.Log.warning(
+                    "Not adopting auth redirect to \(LogRedaction.redactHost(of: resolvedBase)); " +
+                        "keeping \(LogRedaction.redactHost(of: attemptedBase))"
+                )
             }
             return instance
         }
 
-        Current.Log.info("Adopting redirected server URL \(adoptedBase) (was \(attemptedBase))")
+        Current.Log.info(
+            "Adopting redirected server URL \(LogRedaction.redactHost(of: adoptedBase)) " +
+                "(was \(LogRedaction.redactHost(of: attemptedBase)))"
+        )
 
         return with(instance) {
             if let url = $0.internalURL, url.serverBaseURL().baseIsEqual(to: attemptedBase) {
@@ -431,8 +437,7 @@ class OnboardingAuth {
 
         guard let persisted else {
             // Nothing to roll back, so the flow doesn't wait for a revocation that can run until timeout.
-            api.tokenManager.revokeToken().ensure { withExtendedLifetime(api) {} }.cauterize()
-            api.connection.disconnect()
+            api.endSession().ensure { withExtendedLifetime(api) {} }.cauterize()
             // Webhooks sent during onboarding cache an API for the unsaved server; drop only that.
             let identifier = api.server.identifier
             if Current.cachedApis[identifier]?.server === api.server {
@@ -443,10 +448,8 @@ class OnboardingAuth {
 
         let identifier = persisted.identifier
         return firstly {
-            when(resolved: api.tokenManager.revokeToken()).asVoid()
+            when(resolved: api.endSession()).asVoid()
         }.done {
-            api.connection.disconnect()
-
             if let previousInfo = persisted.previousInfo {
                 // This onboarding overwrote a server the user already had, so put it back instead
                 // of deleting it along with everything keyed to its identifier.

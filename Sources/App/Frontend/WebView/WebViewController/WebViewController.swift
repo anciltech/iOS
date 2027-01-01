@@ -50,10 +50,24 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     /// Pins the bottom of `statusBarView`; on iOS it follows the web view's top edge.
     var statusBarBottomConstraint: NSLayoutConstraint?
     var bannerPresenter: any BannerPresenter = DefaultBannerPresenter()
+    /// Retained by the window coordinator so macOS windows keep independent camera overlays across reloads.
+    lazy var windowCameraOverlayPresenter = CameraOverlayPresenter()
+    var cameraOverlayPresenter: CameraOverlayPresenter {
+        Current.isCatalyst ? windowCameraOverlayPresenter : .shared
+    }
+
     var latestLoadError: Error?
 
     var initialURL: URL?
     var initialURLPath: String?
+    /// The one page this web view was opened to show, over the app's own web view (a sheet from a
+    /// native dashboard). It loads that page whatever the user's restore and kiosk settings say,
+    /// and does not record where it goes: the page the app reopens on, and the one handed off to
+    /// other devices, stay the main web view's.
+    var presentedPath: String?
+    /// Told each address a web view opened for one page moves to, so that whoever presented it can
+    /// take it down when it wanders off to somewhere that is not its to show.
+    var onPresentedPathChange: ((String) -> Void)?
     var statusBarButtonsStack: UIStackView?
     var lastNavigationWasServerError = false
     var didHandleServerErrorResponse = false
@@ -77,7 +91,26 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     /// Set when a load failed because of the client certificate (mTLS): the server asked for one the
     /// device does not have, or refused the one it has. No retry fixes that, so the empty state asks for a
     /// certificate import instead. Cleared once the frontend loads or the empty state goes away.
-    var clientCertificateIssue: ClientCertificateIssue?
+    var clientCertificateIssue: ClientCertificateIssue? {
+        didSet {
+            if clientCertificateIssue != nil { rememberCertificateSettingsForIssue() }
+        }
+    }
+
+    /// Set when a load failed because the server's certificate isn't trusted on this device (self-signed, or
+    /// from a private certificate authority). It is the certificate the user is offered to trust; until they
+    /// do, the handshake never gets as far as a client certificate challenge. Cleared once the frontend
+    /// loads or the empty state goes away.
+    var untrustedServerTrust: SecTrust? {
+        didSet {
+            if untrustedServerTrust != nil { rememberCertificateSettingsForIssue() }
+        }
+    }
+
+    /// The server's client certificate and trusted certificates when the certificate problem above was
+    /// recorded. Changing either (an import or a trust from Settings, say) may fix it, so automatic loads
+    /// stop waiting on the problem once they differ.
+    var certificateSettingsForIssue: (clientCertificate: ClientCertificate?, securityExceptions: SecurityExceptions)?
 
     /// Whether the navigation in flight received a client certificate challenge from the server. A TLS
     /// failure after one is a certificate problem, not a connectivity one; reset when a navigation starts.
@@ -123,6 +156,11 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         return scene.activationState == .foregroundActive
     }
 
+    /// The session of the scene this frontend was last shown in. Remembered while the view is in a window:
+    /// by the time a session is discarded its scene may already have let go of its windows, and a
+    /// frontend that is in no window cannot say which session it belonged to.
+    var frontendSceneSessionIdentifier: String?
+
     /// Set when the disconnected empty state was asked for while the scene was not active. Nobody could
     /// see it, and the frontend gets its grace period again once the scene is; see `showEmptyState()`.
     var isEmptyStateDeferredUntilActive = false
@@ -130,6 +168,18 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     /// Set when the scene enters the background and consumed by its next activation, which is how an
     /// activation that follows a backgrounding is told apart from one that follows a system alert.
     var didEnterBackgroundSinceLastActivation = false
+
+    /// Whether any of the app's windows is on screen, `nil` off the Mac. Replaceable in tests.
+    var isAnyAppWindowVisible: (@MainActor () -> Bool)? = {
+        #if targetEnvironment(macCatalyst)
+        return { Current.macBridge.hasVisibleWindow }
+        #else
+        return nil
+        #endif
+    }()
+
+    /// Parks the web view while no window is visible. Replaceable in tests.
+    var webViewParking = WebViewParking()
 
     var blankFrontendRecoveryAttempts = 0
     var contentProcessTerminations = 0
@@ -168,7 +218,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var kioskCancellables = Set<AnyCancellable>()
 
     /// Periodically reloads the page while kiosk mode's "Auto reload" is set to an interval.
-    private var autoReloadTimer: Timer?
+    private(set) var autoReloadTimer: Timer?
 
     /// Handler for gestures over the webview
     let webViewGestureHandler = WebViewGestureHandler()
@@ -328,10 +378,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         becomeFirstResponder()
 
         observeConnectionNotifications()
+        observeWindowVisibility()
         setupKioskModeObservation()
-        #if !targetEnvironment(macCatalyst)
-        setupHingeObservation()
-        #endif
         observeSiriExposureForOnscreenContent()
         // Weakly held; surfaces re-authentication when this server's refresh token is rejected.
         Current.onboardingObservation.register(observer: self)
@@ -436,8 +484,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        rememberFrontendSceneSession()
         updateDatabaseAndPanels()
         updateWindowSceneTitle()
+        updateFrontendParking()
     }
 
     override func didMove(toParent parent: UIViewController?) {
@@ -522,24 +572,36 @@ extension WebViewController {
             .store(in: &kioskCancellables)
     }
 
-    private func applyAutoReload(_ interval: KioskAutoReloadInterval) {
+    func stopKioskModeObservation() {
+        kioskCancellables.removeAll()
+        applyAutoReload(.never)
+    }
+
+    func applyAutoReload(_ interval: KioskAutoReloadInterval) {
         autoReloadTimer?.invalidate()
         autoReloadTimer = nil
         guard let seconds = interval.timeInterval else { return }
         autoReloadTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch connectionState {
-                case .connected, .loaded:
-                    reload()
-                case .disconnected, .unknown:
-                    if overlayState?.emptyState != nil {
-                        recoverDisconnectedFrontend()
-                    }
-                case .authInvalid:
-                    break
-                }
+                self?.performKioskAutoReload()
             }
+        }
+    }
+
+    /// One tick of the kiosk auto-reload timer.
+    func performKioskAutoReload() {
+        // A certificate problem fails every reload the same way until the user acts on it, and each one would
+        // put the loader back over the screen asking them to.
+        guard untrustedServerTrust == nil, clientCertificateIssue == nil else { return }
+        switch connectionState {
+        case .connected, .loaded:
+            reload()
+        case .disconnected, .unknown:
+            if overlayState?.emptyState != nil {
+                recoverDisconnectedFrontend()
+            }
+        case .authInvalid:
+            break
         }
     }
 

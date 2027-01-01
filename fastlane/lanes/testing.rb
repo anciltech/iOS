@@ -2,6 +2,7 @@
 
 require 'json'
 require 'shellwords'
+require 'tempfile'
 
 # Every available simulator of a platform, as `[runtime, device]` pairs.
 def available_simulators(platform)
@@ -22,9 +23,39 @@ def newest_simulator(model, platform)
   newest.last['udid']
 end
 
+# A freshly erased simulator answers no request for notification settings until SpringBoard has
+# loaded its notification sources, part of the work it defers after booting: minutes on the runner,
+# and longer while a test keeps the simulator busy. The app asks once, shortly after the frontend
+# loads, and only then shows its permission request, so a flow that starts first never sees it.
+# `simctl push` waits for the same answer before it delivers, so a notification sent to Settings
+# returns once the simulator is ready.
+def wait_for_notification_server(udid)
+  payload = Tempfile.new(['e2e-ready', '.apns'])
+  payload.write('{"aps":{"alert":"Simulator ready for the E2E flow"}}')
+  payload.close
+  started = Time.now
+  sh("xcrun simctl push #{udid} com.apple.Preferences #{Shellwords.escape(payload.path)}")
+  UI.message("Notification server answered after #{(Time.now - started).round}s")
+ensure
+  payload&.unlink
+end
+
 # Mounts a platform's simulator runtime again when CoreSimulator has lost it, see the script.
 def ensure_simulator_runtime(platform)
   sh('../Tools/EnsureSimulatorRuntime.sh', platform)
+end
+
+# Runs a platform's tests, and once more with the runtime checked again when they fail. The
+# disk-image daemon can also take the runtime down during the run, after the check before it
+# ("The tvOS 27.2 simulator runtime is not available"), or leave a fresh simulator unable to connect
+# ("The test runner hung before establishing connection"). One more attempt covers both; a genuine
+# failure costs one extra run.
+def with_simulator_runtime_retry(platform)
+  yield
+rescue StandardError => e
+  UI.important("The #{platform} tests failed (#{e.message}), checking the runtime and trying once more")
+  ensure_simulator_runtime(platform)
+  yield
 end
 
 desc 'Update the test cases from the fcm repo'
@@ -96,12 +127,17 @@ end
 
 desc 'Run the iOS unit tests'
 lane :test do
-  # The snapshot references were recorded on this iOS, and a newer runtime renders text and controls
-  # differently enough to fail them, so the OS is pinned rather than `latest`: when the runner image
-  # gained iOS 27.2, `latest` moved there and the tests failed on whichever runner had it. CI boots
-  # the same device ahead of time (.github/workflows/ci.yml), so bump both together, and only with
-  # the references re-recorded on the new runtime.
-  simulator = pinned_ios_simulator('iPhone 17', '27.0')
+  # The snapshot references were recorded on this iOS, and another runtime renders text and controls
+  # differently enough to fail them, so the OS is pinned rather than `latest`: a runner image that
+  # gains a newer runtime would otherwise fail the tests on whichever runner has it. CI boots the
+  # same device ahead of time (.github/workflows/ci.yml), so bump both together, and only with the
+  # references re-recorded on the new runtime: run the tests there with
+  # `TEST_RUNNER_SNAPSHOT_TESTING_RECORD=failed` and commit the references that changed.
+  #
+  # The pin moved from 27.0 to 27.2 when the 20261216 runner image made 27.0 unusable: a simulator on
+  # it kept all three of the runner's cores busy for as long as it was booted, and the job either
+  # lost the runner or ran into its time limit.
+  simulator = pinned_ios_simulator('iPhone 17', '27.2')
   run_tests(
     project: 'HomeAssistant.xcodeproj',
     scheme: 'Tests-Unit',
@@ -150,7 +186,7 @@ lane :test_watch do
       "platform=watchOS Simulator,name=#{watch_model},OS=latest"
     end
 
-  watch_tests = lambda do
+  with_simulator_runtime_retry('watchOS') do
     run_tests(
       project: 'HomeAssistant.xcodeproj',
       scheme: 'WatchApp',
@@ -165,16 +201,33 @@ lane :test_watch do
       destination: watch_destination
     )
   end
+end
 
-  begin
-    watch_tests.call
-  rescue StandardError => e
-    # The daemon can also take the runtime down during the run, or leave the fresh watch simulator
-    # unable to connect ("The test runner hung before establishing connection"). One more attempt
-    # with the runtime checked again covers both; a genuine failure costs one extra watch run.
-    UI.important("The watch tests failed (#{e.message}), checking the runtime and trying once more")
-    ensure_simulator_runtime('watchOS')
-    watch_tests.call
+desc 'Run the tvOS tests, and those of the package an Apple TV is signed in with'
+lane :test_tvos do
+  sh('cd ../Sources/HADevicePairing && swift test')
+
+  ensure_simulator_runtime('tvOS')
+  # CI boots this model ahead of time (.github/workflows/ci.yml), so keep the two in step. Which Apple
+  # TVs an image ships changes, and nothing in these tests depends on the model, so any other will do.
+  tv_model = 'Apple TV 4K (4th generation)'
+  newest_tv = available_simulators('tvOS').max_by do |runtime, device|
+    [device['name'] == tv_model ? 1 : 0, runtime.scan(/\d+/).map(&:to_i)]
+  end
+  UI.user_error!('There is no Apple TV simulator') unless newest_tv
+  with_simulator_runtime_retry('tvOS') do
+    run_tests(
+      project: 'HomeAssistant.xcodeproj',
+      scheme: 'TVApp',
+      parallel_testing: false,
+      result_bundle: false,
+      skip_package_dependencies_resolution: true,
+      skip_detect_devices: true,
+      skip_build: true,
+      xcargs: ci_build_xcargs,
+      number_of_retries: 1,
+      destination: "platform=tvOS Simulator,id=#{newest_tv.last['udid']}"
+    )
   end
 end
 
@@ -236,17 +289,26 @@ lane :e2e do |options|
 
   # Unlike the unit test lanes, this one builds: a UI test bundle is run against a separate app,
   # and the bare `test` action cannot resolve `UITargetAppPath` for an app that was never built.
-  run_tests(
+  tests = {
     project: 'HomeAssistant.xcodeproj',
     scheme: 'Tests-UI',
     # The scheme also holds `HomeAssistantUITests`, the fastlane screenshot flow, which expects
     # notification fixtures this lane does not set up.
     only_testing: ["Tests-UI/#{test}"],
-    result_bundle: true,
     skip_package_dependencies_resolution: true,
     skip_detect_devices: true,
     xcargs: 'COMPILER_INDEX_STORE_ENABLE=NO',
-    destination: "platform=iOS Simulator,id=#{udid}",
-    output_directory: 'fastlane/test_output/e2e'
-  )
+    destination: "platform=iOS Simulator,id=#{udid}"
+  }
+  # The widgets flow is some twenty tests long, and its plan only keeps the recordings of the ones
+  # that fail, where the default plan keeps every recording.
+  tests[:testplan] = 'Tests-UI-Widgets' if test == 'WidgetsE2ETests'
+
+  # Built with the simulator shut down, then booted and left idle until it serves notification
+  # settings, so the flow starts on a simulator that can show the app's permission request.
+  run_tests(**tests, build_for_testing: true)
+  sh("xcrun simctl boot #{udid}")
+  sh("xcrun simctl bootstatus #{udid} -b")
+  wait_for_notification_server(udid)
+  run_tests(**tests, test_without_building: true, result_bundle: true, output_directory: 'fastlane/test_output/e2e')
 end

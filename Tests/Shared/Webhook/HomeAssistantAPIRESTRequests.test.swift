@@ -1,3 +1,4 @@
+import Alamofire
 import Foundation
 import OHHTTPStubs
 import OHHTTPStubsSwift
@@ -13,12 +14,9 @@ import UIKit
 struct HomeAssistantAPIRESTRequestsTests {
     private static let host = "a6-rest.example.com"
 
-    private func makeAPI(version: Version? = nil) -> HomeAssistantAPI {
+    private func makeAPI() -> HomeAssistantAPI {
         let server = Server.fake { info in
             info.connection.set(address: URL(string: "http://\(Self.host):8123")!, for: .external)
-            if let version {
-                info.version = version
-            }
         }
         return HomeAssistantAPI(server: server)
     }
@@ -66,42 +64,24 @@ struct HomeAssistantAPIRESTRequestsTests {
         }
     }
 
-    @Test func immutableMappableRequestsDecodeOrReject() async throws {
-        let api = makeAPI()
-        try await withStub(path: "/api/action", { _ in json(["identifier": "OK", "category": "ALARM"]) }) {
-            let immutable: Promise<HomeAssistantAPI.PushActionInfo> = api.requestImmutable(
-                path: "action",
-                callingFunctionName: "t"
-            )
-            let info = try await immutable.asyncValue()
-            #expect(info.identifier == "OK")
-            #expect(info.category == "ALARM")
+    @Test func requestsWithoutAURLToReachTheServerFail() async throws {
+        let server = Server.fake { info in
+            info.connection.set(address: nil, for: .external)
+            info.connection.set(address: nil, for: .internal)
         }
-        await withStub(path: "/api/action", { _ in json(["unexpected": true]) }) {
-            let immutable: Promise<HomeAssistantAPI.PushActionInfo> = api.requestImmutable(
-                path: "action",
-                callingFunctionName: "t"
-            )
-            await #expect(throws: (any Error).self) { try await immutable.asyncValue() }
-        }
-    }
+        let api = HomeAssistantAPI(server: server)
 
-    @Test func mobileAppConfigReadsThePushCategoriesOrDefaults() async throws {
-        let api = makeAPI(version: Version(major: 2024, minor: 1, patch: 0))
-        try await withStub(path: "/api/ios/config", { _ in json(["push": ["categories": []]]) }) {
-            _ = try await api.GetMobileAppConfig().asyncValue()
+        let string: Promise<String> = api.request(path: "a", callingFunctionName: "t")
+        await #expect(throws: ServerConnectionError.self) { try await string.asyncValue() }
+        let object: Promise<StreamCameraResponse> = api.request(path: "a", callingFunctionName: "t")
+        await #expect(throws: ServerConnectionError.self) { try await object.asyncValue() }
+        let array: Promise<[StreamCameraResponse]> = api.request(path: "a", callingFunctionName: "t")
+        await #expect(throws: ServerConnectionError.self) { try await array.asyncValue() }
+        await #expect(throws: ServerConnectionError.self) {
+            try await api.getCameraSnapshot(cameraEntityID: "camera.door").asyncValue()
         }
-        try await withStub(path: "/api/ios/config", { _ in json([:], status: 404) }) {
-            let config = try await api.GetMobileAppConfig().asyncValue()
-            #expect(config.push.categories.isEmpty)
-        }
-        await withStub(path: "/api/ios/config", { _ in json([:], status: 500) }) {
-            await #expect(throws: (any Error).self) { try await api.GetMobileAppConfig().asyncValue() }
-        }
-
-        let legacy = makeAPI(version: Version(major: 0, minor: 110, patch: 0))
-        try await withStub(path: "/api/ios/push", { _ in json(["categories": []]) }) {
-            _ = try await legacy.GetMobileAppConfig().asyncValue()
+        await #expect(throws: ServerConnectionError.self) {
+            try await api.DownloadDataAt(url: URL(string: "/local/a.png")!, needsAuth: true).asyncValue()
         }
     }
 
@@ -159,5 +139,99 @@ struct HomeAssistantAPIRESTRequestsTests {
             }
         }
         #expect(api.temporaryDownloadFileURL()?.pathExtension == "")
+    }
+
+    @Test func relativeDownloadsKeepTheirQuery() async throws {
+        let api = makeAPI()
+        let descriptor = stub(
+            condition: isHost(Self.host) && isPath("/media/local/snapshot.jpg")
+                && containsQueryParams(["t": "1765065600"]),
+            response: { _ in HTTPStubsResponse(data: Data([1, 2, 3]), statusCode: 200, headers: nil) }
+        )
+        defer { HTTPStubs.removeStub(descriptor) }
+
+        let relative = try #require(URL(string: "/media/local/snapshot.jpg?t=1765065600"))
+        let url = try await api.DownloadDataAt(url: relative, needsAuth: true).asyncValue()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let downloaded = try Data(contentsOf: url)
+        #expect(downloaded == Data([1, 2, 3]))
+        #expect(url.pathExtension == "jpg")
+    }
+
+    @Test func unauthenticatedDownloadsFromTheServerPresentItsClientCertificate() throws {
+        let api = makeAPI()
+
+        let serverURL = try #require(URL(string: "http://\(Self.host):8123/api/frigate/clip.mp4"))
+        let serverSession = api.downloadSession(for: serverURL, needsAuth: false)
+        #expect(serverSession !== HomeAssistantAPI.unauthenticatedManager)
+        #expect(serverSession !== api.manager)
+        #expect(serverSession.delegate is ClientCertificateSessionDelegate)
+        #expect(serverSession.serverTrustManager is CustomServerTrustManager)
+        #expect(api.downloadSession(for: serverURL, needsAuth: true) === api.manager)
+
+        let otherPort = try #require(URL(string: "http://\(Self.host):9000/clip.mp4"))
+        #expect(api.downloadSession(for: otherPort, needsAuth: false) === HomeAssistantAPI.unauthenticatedManager)
+
+        let thirdParty = try #require(URL(string: "https://images.example.org/clip.mp4"))
+        #expect(api.downloadSession(for: thirdParty, needsAuth: false) === HomeAssistantAPI.unauthenticatedManager)
+    }
+
+    @Test func unauthenticatedDownloadsKeepTheClientCertificateFromRedirectedHosts() throws {
+        let server = Server.fake { info in
+            info.connection.set(address: URL(string: "http://\(Self.host):8123")!, for: .external)
+            info.connection.clientCertificate = ClientCertificate(
+                keychainIdentifier: "missing-redirect-test-identity",
+                displayName: "Redirect Test"
+            )
+        }
+        let api = HomeAssistantAPI(server: server)
+        let serverURL = try #require(URL(string: "http://\(Self.host):8123/api/frigate/clip.mp4"))
+        let download = api.downloadSession(for: serverURL, needsAuth: false).delegate
+        let redirect = "redirect.example.org"
+
+        let redirected = challengeDisposition(download, host: redirect, port: 443)
+        let otherPort = challengeDisposition(download, host: Self.host, port: 9000)
+        let serverHost = challengeDisposition(download, host: Self.host, port: 8123)
+        let unscoped = challengeDisposition(api.manager.delegate, host: redirect, port: 443)
+
+        #expect(redirected == .performDefaultHandling)
+        #expect(otherPort == .performDefaultHandling)
+        #expect(serverHost == .cancelAuthenticationChallenge)
+        #expect(unscoped == .cancelAuthenticationChallenge)
+    }
+
+    private func challengeDisposition(
+        _ delegate: SessionDelegate,
+        host: String,
+        port: Int
+    ) -> URLSession.AuthChallengeDisposition? {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: URL(string: "https://\(host):\(port)/clip.mp4")!)
+        let challenge = URLAuthenticationChallenge(
+            protectionSpace: URLProtectionSpace(
+                host: host,
+                port: port,
+                protocol: NSURLProtectionSpaceHTTPS,
+                realm: nil,
+                authenticationMethod: NSURLAuthenticationMethodClientCertificate
+            ),
+            proposedCredential: nil,
+            previousFailureCount: 0,
+            failureResponse: nil,
+            error: nil,
+            sender: ChallengeSender()
+        )
+        var disposition: URLSession.AuthChallengeDisposition?
+        delegate.urlSession(session, task: task, didReceive: challenge) { result, _ in
+            disposition = result
+        }
+        return disposition
+    }
+
+    private final class ChallengeSender: NSObject, URLAuthenticationChallengeSender {
+        func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
+        func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
+        func cancel(_ challenge: URLAuthenticationChallenge) {}
     }
 }

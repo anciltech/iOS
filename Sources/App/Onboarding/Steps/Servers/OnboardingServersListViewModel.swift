@@ -30,6 +30,9 @@ final class OnboardingServersListViewModel: ObservableObject {
     var discoveryAdoptionTimeout: TimeInterval = 2
     private static let discoveryPollInterval = NSEC_PER_SEC / 10
 
+    /// Builds the flow that authenticates a selected instance. Overridable so tests can settle it.
+    var makeAuthentication: () -> OnboardingAuth = { OnboardingAuth() }
+
     private var discovery = Current.bonjour()
     private var cancellables = Set<AnyCancellable>()
     private let shouldDismissOnSuccess: Bool
@@ -140,9 +143,12 @@ final class OnboardingServersListViewModel: ObservableObject {
     }
 
     private func authenticate(to instance: DiscoveredHomeAssistant, presenter: OnboardingAuthPresenter) {
-        Current.Log.verbose("Selected instance \(instance)")
+        Current.Log.verbose(
+            "Selected instance at \(LogRedaction.redactHost(of: instance.internalOrExternalURL)), " +
+                "version \(instance.version?.description ?? "unknown")"
+        )
 
-        let authentication = OnboardingAuth()
+        let authentication = makeAuthentication()
 
         authentication.authenticate(to: instance, presenter: presenter).pipe { [weak self] result in
             DispatchQueue.main.async {

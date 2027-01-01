@@ -47,7 +47,11 @@ public struct SensorResponse {
 
 public class SensorContainer {
     private let providers = HAProtected<[SensorProvider.Type]>(value: [])
-    private let observers = HAProtected<NSHashTable<AnyObject>>(value: .init(options: .weakMemory))
+    /// Told apart by identity: asking a Swift object for its hash looks its type up the first time,
+    /// which for every signaler's type took the main thread for a while as the app launched.
+    private let observers = HAProtected<NSHashTable<AnyObject>>(
+        value: .init(options: [.weakMemory, .objectPointerPersonality])
+    )
     private let providerDependencies: SensorProviderDependencies
     private let enablement = SensorEnablementStore()
 
@@ -257,7 +261,11 @@ public class SensorContainer {
         )
 
         let generatedBatches = firstly {
+            let isAppExtension = Current.isAppExtension
             let promises = providers.read { $0 }
+                .filter { providerType in
+                    !(isAppExtension && providerType is AppProcessSensorProvider.Type)
+                }
                 .filter { providerType in
                     if let limitedTo {
                         return limitedTo.contains(where: { ObjectIdentifier($0) == ObjectIdentifier(providerType) })

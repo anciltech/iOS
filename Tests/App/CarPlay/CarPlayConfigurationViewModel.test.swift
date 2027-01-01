@@ -51,6 +51,35 @@ struct CarPlayConfigurationViewModelTests {
         #expect(folder.items?.first?.serverId == "server2")
     }
 
+    @Test func updateItemEditsOnlyTheChosenCopyOfAnEntity() {
+        let viewModel = CarPlayConfigurationViewModel()
+        let lock = MagicItem(id: "lock.front_door", serverId: "server1", type: .entity)
+        viewModel.addItem(lock)
+        viewModel.addItem(lock)
+
+        var edited = lock
+        edited.displayText = "Second"
+        viewModel.updateItem(edited, at: 1)
+
+        #expect(viewModel.config.quickAccessItems.map(\.displayText) == [nil, "Second"])
+    }
+
+    @Test func updateItemInFolderEditsOnlyTheChosenCopyOfAnEntity() throws {
+        let viewModel = CarPlayConfigurationViewModel()
+        viewModel.addFolder(named: "My Folder")
+        let folderId = try #require(viewModel.config.quickAccessItems.first(where: { $0.type == .folder })?.id)
+        let lock = MagicItem(id: "lock.front_door", serverId: "server1", type: .entity)
+        viewModel.addItemToFolder(folderId: folderId, item: lock)
+        viewModel.addItemToFolder(folderId: folderId, item: lock)
+
+        var edited = lock
+        edited.displayText = "Second"
+        viewModel.updateItemInFolder(folderId: folderId, item: edited, at: 1)
+
+        let folder = try #require(viewModel.config.quickAccessItems.first(where: { $0.id == folderId }))
+        #expect(folder.items?.map(\.displayText) == [nil, "Second"])
+    }
+
     // MARK: - Loading, saving and deleting
 
     private final class StubMagicItemProvider: MagicItemProviderProtocol {
@@ -136,6 +165,20 @@ struct CarPlayConfigurationViewModelTests {
         }
     }
 
+    /// Whoever leaves TestFlight can have the home dashboard among their tabs.
+    @Test @MainActor func outsideTestFlightAStoredHomeTabIsLeftOut() async throws {
+        Current.isTestFlight = false
+        let database = try CarPlayTestDatabase.make()
+        try seed(database, CarPlayConfig(tabs: [.home, .domains, .settings]))
+
+        try await withDatabase(database) {
+            let viewModel = CarPlayConfigurationViewModel()
+            viewModel.loadConfig()
+            let loaded = await carPlayEventually { viewModel.config.tabs == [.domains, .settings] }
+            #expect(loaded)
+        }
+    }
+
     /// An item handed over from the frontend's "Add to" is appended once loading finishes, and the
     /// change saves itself.
     @Test @MainActor func aPrefilledItemIsAddedToTheDefaultConfigAndSaved() async throws {
@@ -211,10 +254,10 @@ struct CarPlayConfigurationViewModelTests {
         #expect(viewModel.config.tabs.filter { $0 == .domains }.count == 1)
 
         viewModel.moveTab(from: IndexSet(integer: 0), to: viewModel.config.tabs.count)
-        #expect(viewModel.config.tabs.last == .quickAccess)
+        #expect(viewModel.config.tabs.last == .home)
 
-        viewModel.updateTab(.areas, active: false)
-        #expect(!viewModel.config.tabs.contains(.areas))
+        viewModel.updateTab(.quickAccess, active: false)
+        #expect(!viewModel.config.tabs.contains(.quickAccess))
         #expect(viewModel.config.tabFolders?.count == 1, "a folder with a tab stays")
 
         let folderIndex = viewModel.config.tabs.firstIndex { $0.folderId != nil }

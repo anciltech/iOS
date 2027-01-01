@@ -52,6 +52,7 @@ public class HomeAssistantAPI {
 
     public private(set) var manager: Alamofire.Session!
     public static let unauthenticatedManager: Alamofire.Session = configureSessionManager()
+    private let serverUnauthenticatedManager: Alamofire.Session
 
     public let tokenManager: TokenManager
     /// Fixed for the lifetime of the API: the token manager, the websocket's connection-info and
@@ -119,6 +120,11 @@ public class HomeAssistantAPI {
         self.server = server
         let tokenManager = TokenManager(server: server)
         self.tokenManager = tokenManager
+        self.serverUnauthenticatedManager = HomeAssistantAPI.configureSessionManager(
+            urlConfig: urlConfig,
+            delegate: ClientCertificateSessionDelegate(server: server, presentsCertificateOnlyToServerHosts: true),
+            trustManager: CustomServerTrustManager(server: server)
+        )
 
         // Create URLSession for HAKit REST API calls with certificate handling
         Current.Log.info("[mTLS] Creating HAKit URLSession for server: \(server.info.name)")
@@ -405,7 +411,7 @@ public class HomeAssistantAPI {
                         .addEvent(ClientEvent(text: message, type: .networkRequest, payload: [
                             "error": String(describing: error),
                         ]))
-                    return register()
+                    return registerAgain()
                 case .unregisteredIdentifier,
                      .unacceptableStatusCode,
                      .replaced,
@@ -420,7 +426,6 @@ public class HomeAssistantAPI {
 
             if !Current.isAppExtension {
                 promises.append(getConfig())
-                promises.append(Current.modelManager.fetch(apis: [self]))
                 promises.append(updateComplications(passively: false).asVoid())
                 promises.append(registerSensorsIfAppVersionChanged())
             }
@@ -469,12 +474,38 @@ public class HomeAssistantAPI {
         }
     }
 
+    func downloadSession(for url: URL, needsAuth: Bool) -> Alamofire.Session {
+        if needsAuth {
+            return manager
+        }
+
+        guard let identity = url.hostAndPortIdentity,
+              URL.hostAndPortIdentities(of: server.info.connection.configuredURLs).contains(identity) else {
+            return Self.unauthenticatedManager
+        }
+
+        return serverUnauthenticatedManager
+    }
+
+    /// `base` with the path of `relative` appended and the query of `relative` kept as the query,
+    /// e.g. `/media/local/snapshot.jpg?t=1` from a notification attachment. Appending the whole
+    /// string as a path component would percent-encode the `?` into the path.
+    private static func url(appendingPathAndQueryOf relative: URL, to base: URL) -> URL {
+        let appended = base.appendingPathComponent(relative.path)
+        guard let query = URLComponents(url: relative, resolvingAgainstBaseURL: false)?.percentEncodedQuery,
+              var components = URLComponents(url: appended, resolvingAgainstBaseURL: false) else {
+            return appended
+        }
+        components.percentEncodedQuery = query
+        return components.url ?? appended
+    }
+
     public func DownloadDataAt(url: URL, needsAuth: Bool) -> Promise<URL> {
         Promise { seal in
             Task { [self] in
                 var finalURL = url
 
-                let dataManager: Alamofire.Session = needsAuth ? manager : Self.unauthenticatedManager
+                let dataManager = downloadSession(for: url, needsAuth: needsAuth)
 
                 if needsAuth {
                     guard let activeURL = await server.activeURL() else {
@@ -485,7 +516,7 @@ public class HomeAssistantAPI {
                     if !url.absoluteString.hasPrefix(activeURL.absoluteString) {
                         Current.Log
                             .verbose("URL does not contain base URL, prepending base URL to \(url.absoluteString)")
-                        finalURL = activeURL.appendingPathComponent(url.absoluteString)
+                        finalURL = Self.url(appendingPathAndQueryOf: url, to: activeURL)
                     }
 
                     Current.Log.verbose("Data download needs auth!")
@@ -549,10 +580,6 @@ public class HomeAssistantAPI {
 
             Current.crashReporter.setUserProperty(value: config.Version, name: "HA_Version")
         }
-    }
-
-    public func GetLogbook() -> Promise<[LogbookEntry]> {
-        request(path: "logbook", callingFunctionName: "\(#function)")
     }
 
     public func CallService(
@@ -625,6 +652,24 @@ public class HomeAssistantAPI {
         }
     }
 
+    public func endSession() -> Promise<Void> {
+        connection.disconnect()
+        return tokenManager.revokeToken().done { [tokenManager] _ in
+            tokenManager.handleTokenRevoked()
+        }
+    }
+
+    private func registerAgain() -> Promise<Void> {
+        Promise { seal in
+            Task { [self] in
+                await RegistrationOwnership.correctDeviceID(for: server, on: self)
+                seal.fulfill(())
+            }
+        }.then { [self] in
+            register()
+        }
+    }
+
     public func register(deviceName: String? = nil) -> Promise<Void> {
         let identity = Current.settingsStore.registrationIdentity(for: server)
 
@@ -648,6 +693,8 @@ public class HomeAssistantAPI {
                 server.connection.cloudhookURL = resp.CloudhookURL
                 server.connection.webhookID = resp.WebhookID
                 server.connection.webhookSecret = resp.WebhookSecret
+                // The device of the registration this one takes over from; the next get_config has the new one.
+                server.hassDeviceId = nil
                 if let deviceName, deviceName != server.mobileAppDeviceName {
                     server.setSetting(value: deviceName, for: .overrideDeviceName)
                 }
@@ -684,27 +731,6 @@ public class HomeAssistantAPI {
         let name = server.info.mobileAppDeviceName
         guard server.info.setting(for: .registeredDeviceName) != name else { return }
         server.update { $0.setSetting(value: name, for: .registeredDeviceName) }
-    }
-
-    public func GetMobileAppConfig() -> Promise<MobileAppConfig> {
-        firstly { () -> Promise<MobileAppConfig> in
-            if server.info.version < .mobileAppConfig {
-                let old: Promise<MobileAppConfigPush> = requestImmutable(
-                    path: "ios/push",
-                    callingFunctionName: "\(#function)"
-                )
-                return old.map { MobileAppConfig(push: $0) }
-            } else {
-                return requestImmutable(path: "ios/config", callingFunctionName: "\(#function)")
-            }
-        }.recover { error -> Promise<MobileAppConfig> in
-            if case AFError.responseValidationFailed(reason: .unacceptableStatusCode(code: 404)) = error {
-                Current.Log.info("ios component is not loaded; pretending there's no push config")
-                return .value(.init())
-            }
-
-            throw error
-        }
     }
 
     public func StreamCamera(entityId: String) -> Promise<StreamCameraResponse> {
@@ -1005,9 +1031,15 @@ public class HomeAssistantAPI {
         ]
 
         return when(resolved: actions.map { action -> Promise<Void> in
-            Current.Log.verbose("Sending action: \(action.eventType) payload: \(action.eventData)")
+            Current.Log.verbose(
+                "Sending action: \(action.eventType) payload: \(LogRedaction.redactValues(in: action.eventData))"
+            )
             return CreateEvent(eventType: action.eventType, eventData: action.eventData)
-        }).asVoid()
+        }).map { results in
+            for case let .rejected(error) in results {
+                throw error
+            }
+        }
     }
 
     public func executeActionForDomainType(domain: Domain, entityId: String, state: String) -> Promise<Void> {
@@ -1051,7 +1083,13 @@ public class HomeAssistantAPI {
         }.get { sensors in
             Current.Log.verbose("Registering sensors \(sensors.map(\.UniqueID))")
         }.thenMap { [server] sensor in
-            Current.webhooks.send(server: server, request: .init(type: "register_sensor", data: sensor.toJSON()))
+            Current.webhooks.send(
+                server: server,
+                request: .init(
+                    type: "register_sensor",
+                    data: sensor.registrationPayload(serverVersion: server.info.version)
+                )
+            )
         }.tap { result in
             Current.Log.info("finished registering sensors: \(result)")
         }.asVoid().get { [server] _ in
@@ -1371,10 +1409,12 @@ public class HomeAssistantAPI {
 
     /// The completion may be called twice: first with a previously cached picture (if one exists),
     /// then with the freshly fetched picture. When the fetch fails and a cached picture was already
-    /// delivered, the cached delivery stands and no `nil` follows.
+    /// delivered, the cached delivery stands and no `nil` follows: `onFetchFailure` is what tells
+    /// that the picture shown may be an old one.
     @discardableResult
     public func profilePicture(
         for user: HAResponseCurrentUser,
+        onFetchFailure: (() -> Void)? = nil,
         completion: @escaping (UIImage?) -> Void
     ) -> HACancellable {
         updateProfileNameCache(user.name)
@@ -1396,6 +1436,7 @@ public class HomeAssistantAPI {
                 for: user,
                 cancellable: cancellable,
                 hasCachedFallback: cached != nil,
+                onFetchFailure: onFetchFailure,
                 completion: completion
             )
         }
@@ -1447,8 +1488,15 @@ public class HomeAssistantAPI {
         for user: HAResponseCurrentUser,
         cancellable: ProfilePictureCancellable,
         hasCachedFallback: Bool,
+        onFetchFailure: (() -> Void)? = nil,
         completion: @escaping (UIImage?) -> Void
     ) {
+        let fail = {
+            if !hasCachedFallback {
+                completion(nil)
+            }
+            onFetchFailure?()
+        }
         cancellable.add(resolveProfilePictureURL(for: user) { [weak self] result in
             guard !cancellable.isCancelled else { return }
             guard let self else {
@@ -1467,14 +1515,12 @@ public class HomeAssistantAPI {
                         if let image = UIImage(data: data) {
                             self.storeProfilePictureInCache(data)
                             completion(image)
-                        } else if !hasCachedFallback {
-                            completion(nil)
+                        } else {
+                            fail()
                         }
                     case let .failure(error):
                         Current.Log.error("Failed to download profile picture: \(error)")
-                        if !hasCachedFallback {
-                            completion(nil)
-                        }
+                        fail()
                     }
                 }
             case .missing:
@@ -1482,9 +1528,7 @@ public class HomeAssistantAPI {
                 removeProfilePictureFromCache()
                 completion(nil)
             case .failure:
-                if !hasCachedFallback {
-                    completion(nil)
-                }
+                fail()
             }
         })
     }

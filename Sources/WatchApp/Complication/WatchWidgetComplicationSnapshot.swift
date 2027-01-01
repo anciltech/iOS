@@ -74,6 +74,8 @@ struct WatchWidgetComplicationSnapshot: Codable, Equatable {
     /// Whether `iconData`'s baked-in color is one the user picked. Optional and last, so older
     /// payloads still decode.
     var iconUsesCustomColor: Bool?
+    /// Whether the complication's server is hidden from the watch, which leaves its place on the face empty.
+    var isHidden: Bool?
 
     init(
         id: String,
@@ -132,8 +134,7 @@ struct WatchWidgetComplicationSnapshot: Codable, Equatable {
         if let mainTemplate = config.customTextTemplate, let mainTemplateResult {
             rendered[mainTemplate] = mainTemplateResult
         }
-        let slotConfigs = (config.families ?? [:]).values.flatMap { ($0.slots ?? [:]).values }
-        let customTemplates = Set(slotConfigs.flatMap { $0.formula?.templates ?? [] })
+        let customTemplates = config.slotTemplates
             .union(config.gaugeLabelTemplates)
             .subtracting(rendered.keys)
         for template in customTemplates {
@@ -420,6 +421,24 @@ struct WatchWidgetComplicationSnapshot: Codable, Equatable {
             // keeps these tinting with the face, the way they already do.
             menuName: complication.displayName
         )
+    }
+
+    /// Holds the place of a complication whose server is hidden from the watch. Without it the face would take
+    /// the complication for a deleted one, and show another in its place.
+    static func hidden(id: String, name: String) -> WatchWidgetComplicationSnapshot {
+        var snapshot = WatchWidgetComplicationSnapshot(
+            id: id,
+            family: "",
+            title: "",
+            subtitle: "",
+            inlineText: "",
+            fraction: nil,
+            tint: nil,
+            iconData: nil,
+            menuName: name
+        )
+        snapshot.isHidden = true
+        return snapshot
     }
 
     static var placeholder: WatchWidgetComplicationSnapshot {

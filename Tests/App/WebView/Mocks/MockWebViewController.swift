@@ -13,6 +13,7 @@ final class MockWebViewController: WebViewControllerProtocol {
     var server: Server = ServerFixture.standard
     var connectionState: FrontEndConnectionState = .connected
     var overlayedController: UIViewController?
+    lazy var cameraOverlayPresenter = CameraOverlayPresenter()
     var assistZoomAnchorView: UIView?
     var pendingAssistZoomSourceView: UIView?
     var presentsNextAssistAsSheet = false
@@ -81,8 +82,9 @@ final class MockWebViewController: WebViewControllerProtocol {
         openInBrowserCalled = true
     }
 
+    private(set) var styleUICallCount = 0
     func styleUI() {
-        // Simulate styling UI
+        styleUICallCount += 1
     }
 
     func presentOverlayController(controller: UIViewController, animated: Bool) {

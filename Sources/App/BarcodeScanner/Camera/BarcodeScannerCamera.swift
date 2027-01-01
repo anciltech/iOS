@@ -12,6 +12,10 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
     private var isCaptureSessionConfigured = false
     private var deviceInput: AVCaptureDeviceInput?
     private var videoOutput: AVCaptureVideoDataOutput?
+    private var videoOrientation: AVCaptureVideoOrientation = .portrait
+    /// How far to turn the picture, as the system says it. `nil` where it does not, and the interface
+    /// orientation is used instead.
+    private var videoRotationAngle: CGFloat?
     private let metadataOutput = AVCaptureMetadataOutput()
     private var sessionQueue: DispatchQueue!
     private let feedbackGenerator = UINotificationFeedbackGenerator()
@@ -27,30 +31,19 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
         ).devices
     }
 
-    public var screenSize: CGSize? {
+    /// Where on the screen codes are looked for. The whole picture until it is known.
+    var scanArea: BarcodeScannerScanArea? {
         didSet {
-            // Prevent unnecessary updates
-            guard let screenSize else { return }
-            // Calculate normalized rectOfInterest for AVFoundation
-            let cameraSquareSize = BarcodeScannerView.cameraSquareSize
-            let x = (screenSize.width - cameraSquareSize) / 2.0
-            let y = (screenSize.height - cameraSquareSize) / 2.0
-            // AVFoundation expects (x, y, width, height) in normalized coordinates (0-1),
-            // and (0,0) is top-left of the video in portrait orientation
-            let normalizedX = y / screenSize.height
-            let normalizedY = x / screenSize.width
-            let normalizedWidth = cameraSquareSize / screenSize.height
-            let normalizedHeight = cameraSquareSize / screenSize.width
-            captureSession.beginConfiguration()
-            metadataOutput.rectOfInterest = CGRect(
-                x: normalizedX,
-                y: normalizedY,
-                width: normalizedWidth,
-                height: normalizedHeight
-            )
-            captureSession.commitConfiguration()
+            guard let scanArea, scanArea != oldValue else { return }
+            sessionQueue.async { [self] in
+                sessionScanArea = scanArea
+                applyScanArea()
+            }
         }
     }
+
+    /// The scan area as the session queue knows it.
+    private var sessionScanArea: BarcodeScannerScanArea?
 
     private var availableCaptureDevices: [AVCaptureDevice] {
         allBackCaptureDevices
@@ -58,7 +51,7 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
             .filter({ !$0.isSuspended })
     }
 
-    private var captureDevice: AVCaptureDevice? {
+    private(set) var captureDevice: AVCaptureDevice? {
         didSet {
             guard let captureDevice else { return }
             Current.Log.info("Using capture device: \(captureDevice.localizedName)")
@@ -83,6 +76,10 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
 
     var isPreviewPaused = false
 
+    /// Where camera access is read and asked for. Replaceable so tests never raise the system prompt.
+    var authorizationStatus: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .video) }
+    var requestAccess: () async -> Bool = { await AVCaptureDevice.requestAccess(for: .video) }
+
     lazy var previewStream: AsyncStream<CIImage>? = AsyncStream { continuation in
         addToPreviewStream = { [weak self] ciImage in
             guard let self else { return }
@@ -100,12 +97,13 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
         feedbackGenerator.prepare()
     }
 
-    private func configureCaptureSession(completionHandler: (_ success: Bool) -> Void) {
+    func configureCaptureSession(completionHandler: (_ success: Bool) -> Void) {
         var success = false
 
         captureSession.beginConfiguration()
 
         defer {
+            applyVideoOrientation()
             self.captureSession.commitConfiguration()
             completionHandler(success)
         }
@@ -167,14 +165,14 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
     }
 
     private func checkAuthorization() async -> Bool {
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        switch authorizationStatus() {
         case .authorized:
             Current.Log.info("Camera access authorized.")
             return true
         case .notDetermined:
             Current.Log.info("Camera access not determined.")
             sessionQueue.suspend()
-            let status = await AVCaptureDevice.requestAccess(for: .video)
+            let status = await requestAccess()
             sessionQueue.resume()
             return status
         case .denied:
@@ -257,6 +255,8 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
 
         sessionQueue.async { [self] in
             configureCaptureSession { success in
+                // Only now is the format known that the camera takes its pictures in.
+                self.applyScanArea()
                 guard success else { return }
                 self.captureSession.startRunning()
             }
@@ -306,15 +306,71 @@ final class BarcodeScannerCamera: NSObject, @unchecked Sendable {
         }
     }
 
-    // TODO: Modernization - `UIScreen.main` is deprecated. Rotate frames with
-    // `AVCaptureDevice.RotationCoordinator` (iOS 17+) driven by the preview, or read the screen of the
-    // window hosting the preview (`view.window?.windowScene?.screen`) instead of the main screen.
-    private var deviceOrientation: UIDeviceOrientation {
-        var orientation = UIDevice.current.orientation
-        if orientation == UIDeviceOrientation.unknown {
-            orientation = UIScreen.main.orientation
+    var currentVideoOrientation: AVCaptureVideoOrientation {
+        get async {
+            await withCheckedContinuation { continuation in
+                sessionQueue.async { [self] in
+                    continuation.resume(returning: videoOrientation)
+                }
+            }
         }
-        return orientation
+    }
+
+    func updateVideoOrientation(for interfaceOrientation: UIInterfaceOrientation) {
+        guard let orientation = AVCaptureVideoOrientation(interfaceOrientation: interfaceOrientation) else { return }
+        sessionQueue.async { [self] in
+            videoOrientation = orientation
+            applyVideoOrientation()
+        }
+    }
+
+    var currentVideoRotationAngle: CGFloat {
+        get async {
+            await withCheckedContinuation { continuation in
+                sessionQueue.async { [self] in
+                    continuation.resume(returning: rotationAngle)
+                }
+            }
+        }
+    }
+
+    func updateVideoRotationAngle(_ angle: CGFloat) {
+        sessionQueue.async { [self] in
+            guard videoRotationAngle != angle else { return }
+            videoRotationAngle = angle
+            applyVideoOrientation()
+        }
+    }
+
+    /// How far the picture is turned, whichever of the two says so.
+    private var rotationAngle: CGFloat {
+        if let videoRotationAngle {
+            return videoRotationAngle
+        }
+        return switch videoOrientation {
+        case .landscapeRight: 0
+        case .portraitUpsideDown: 270
+        case .landscapeLeft: 180
+        default: 90
+        }
+    }
+
+    private func applyVideoOrientation() {
+        let connection = videoOutput?.connection(with: .video)
+        if #available(iOS 17, *), let videoRotationAngle {
+            connection?.setVideoRotationAngleIfSupported(videoRotationAngle)
+        } else {
+            connection?.setVideoOrientationIfSupported(videoOrientation)
+        }
+        applyScanArea()
+    }
+
+    private func applyScanArea() {
+        // Without a camera there is no picture to look in, and so no part of it.
+        let size = captureDevice.map { CMVideoFormatDescriptionGetDimensions($0.activeFormat.formatDescription) }
+        let sensorSize = CGSize(width: Int(size?.width ?? 0), height: Int(size?.height ?? 0))
+        let rect = sessionScanArea?.rectOfInterest(sensorSize: sensorSize, rotationAngle: rotationAngle)
+        metadataOutput.rectOfInterest = rect ?? BarcodeScannerScanArea.wholePicture
     }
 }
 
@@ -325,12 +381,6 @@ extension BarcodeScannerCamera: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         guard let pixelBuffer = sampleBuffer.imageBuffer else { return }
-
-        if connection.isVideoOrientationSupported,
-           let videoOrientation = AVCaptureVideoOrientation(deviceOrientation: deviceOrientation) {
-            connection.videoOrientation = videoOrientation
-        }
-
         addToPreviewStream?(CIImage(cvPixelBuffer: pixelBuffer))
     }
 }

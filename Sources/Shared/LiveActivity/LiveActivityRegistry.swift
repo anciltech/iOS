@@ -65,13 +65,9 @@ public actor LiveActivityRegistry: LiveActivityRegistryProtocol {
             after previous: ActivityContent<HALiveActivityAttributes.ContentState>?,
             attributes: HALiveActivityAttributes
         ) -> ActivityContent<HALiveActivityAttributes.ContentState> {
-            var carried = state
-            if let previous {
-                carried = LiveActivityRegistry.carryForwardChronometerAnchor(previous: previous.state, new: carried)
-            }
-            return ActivityContent(
-                state: carried.fittingActions(for: attributes, from: serverWebhookId),
-                staleDate: LiveActivityRegistry.staleDate(for: carried),
+            ActivityContent(
+                state: state.fittingActions(for: attributes, from: serverWebhookId),
+                staleDate: LiveActivityRegistry.staleDate(for: state),
                 relevanceScore: relevanceScore ?? previous?.relevanceScore ?? kLiveActivityDefaultRelevanceScore
             )
         }
@@ -477,34 +473,6 @@ public actor LiveActivityRegistry: LiveActivityRegistryProtocol {
         return Date().addingTimeInterval(kLiveActivityStaleInterval)
     }
 
-    // MARK: - Bounded Count-Up Anchor
-
-    /// Preserve a bounded count-up's start anchor across updates.
-    ///
-    /// A bounded count-up is requested with a negative relative `when`, which the handler resolves
-    /// to `chronometerStart = now` and `countdownEnd = now + |when|`. An update that re-sends the
-    /// same `when` re-stamps both from its own receipt time, which would visually reset the elapsed
-    /// timer to 0:00. When the previous state is a bounded count-up of the same duration (within
-    /// 1 s, absorbing parse-time jitter), keep its anchor and end so the timer keeps running;
-    /// a different duration means a new timer and re-anchors as sent.
-    static func carryForwardChronometerAnchor(
-        previous: HALiveActivityAttributes.ContentState,
-        new: HALiveActivityAttributes.ContentState
-    ) -> HALiveActivityAttributes.ContentState {
-        guard new.chronometer == true,
-              let newStart = new.chronometerStart,
-              let newEnd = new.countdownEnd,
-              let previousStart = previous.chronometerStart,
-              let previousEnd = previous.countdownEnd else { return new }
-        let newDuration = newEnd.timeIntervalSince(newStart)
-        let previousDuration = previousEnd.timeIntervalSince(previousStart)
-        guard abs(newDuration - previousDuration) < 1 else { return new }
-        var carried = new
-        carried.chronometerStart = previousStart
-        carried.countdownEnd = previousEnd
-        return carried
-    }
-
     // MARK: - Private — Duplicate Resolution
 
     /// Whether `candidate` was started more recently than `current`, by the server-stamped
@@ -535,7 +503,12 @@ public actor LiveActivityRegistry: LiveActivityRegistryProtocol {
 
                 // Observe activity lifecycle — clean up and notify HA when dismissed
                 group.addTask {
-                    for await state in activity.activityStateUpdates {
+                    // The updates only tell of changes from here on. An activity that ended before this
+                    // got to run is told by the state it is in, unless the registry ended it, which cancels
+                    // this first.
+                    var updates = activity.activityStateUpdates.makeAsyncIterator()
+                    var nextState: ActivityState? = activity.activityState
+                    while !Task.isCancelled, let state = nextState {
                         switch state {
                         case .dismissed, .ended:
                             await self.reportActivityDismissed(tag: activity.attributes.tag)
@@ -549,6 +522,7 @@ public actor LiveActivityRegistry: LiveActivityRegistryProtocol {
                         @unknown default:
                             break
                         }
+                        nextState = await updates.next()
                     }
                 }
             }
@@ -560,7 +534,7 @@ public actor LiveActivityRegistry: LiveActivityRegistryProtocol {
     /// Report a new activity push token to the server that started the activity (or to all servers
     /// when its origin is unknown — see `tokenTargetServers`).
     /// The token is used by the relay server to send APNs updates directly to this activity.
-    private func reportPushToken(_ tokenHex: String, for activity: Activity<HALiveActivityAttributes>) async {
+    func reportPushToken(_ tokenHex: String, for activity: Activity<HALiveActivityAttributes>) async {
         let tag = activity.attributes.tag
         // Only report for the activity currently tracked for this tag. A duplicate that has been (or
         // is about to be) collapsed in favour of a newer start must not push its token: that would

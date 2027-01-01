@@ -5,6 +5,13 @@ import PromiseKit
 import Shared
 
 class NFCReader: NSObject, NFCTagReaderSessionDelegate {
+    /// What reading a tag asks of its session: `NFCTagReaderSession`, or a stand-in in tests.
+    protocol Session: AnyObject {
+        func connect(to tag: NFCTag, completionHandler: @escaping @Sendable ((any Error)?) -> Void)
+        func invalidate()
+        func invalidate(errorMessage: String)
+    }
+
     private var readerSession: NFCTagReaderSession!
     public let promise: Promise<NFCNDEFMessage>
     private let seal: Resolver<NFCNDEFMessage>
@@ -21,15 +28,25 @@ class NFCReader: NSObject, NFCTagReaderSessionDelegate {
         }
     }
 
-    override init() {
+    /// - Parameter beginSession: Starts the reader's session; tests pass one that starts nothing.
+    init(beginSession: (NFCReader) -> Void = { $0.beginSession() }) {
         (self.promise, self.seal) = Promise<NFCNDEFMessage>.pending()
 
         super.init()
-        self.readerSession = NFCTagReaderSession(
+        beginSession(self)
+    }
+
+    private func beginSession() {
+        readerSession = NFCTagReaderSession(
             pollingOption: [.iso14443, .iso15693, .iso18092],
             delegate: self,
             queue: nil
         )
+        // Where there is no NFC to read with, CoreNFC hands back no session at all rather than one that fails.
+        guard readerSession != nil else {
+            seal.reject(CoreNFC.NFCReaderError(.readerErrorUnsupportedFeature))
+            return
+        }
         readerSession.alertMessage = L10n.Nfc.Read.startMessage(Current.device.inspecificModel())
         readerSession.begin()
     }
@@ -42,6 +59,10 @@ class NFCReader: NSObject, NFCTagReaderSessionDelegate {
     }
 
     func tagReaderSession(_ session: NFCTagReaderSession, didDetect tags: [NFCTag]) {
+        read(tags, in: session)
+    }
+
+    func read(_ tags: [NFCTag], in session: Session) {
         guard let tag = tags.first else {
             return
         }
@@ -91,4 +112,6 @@ class NFCReader: NSObject, NFCTagReaderSessionDelegate {
         }
     }
 }
+
+extension NFCTagReaderSession: NFCReader.Session {}
 #endif

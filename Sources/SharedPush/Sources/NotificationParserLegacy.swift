@@ -139,7 +139,7 @@ public struct LegacyNotificationParserImpl: LegacyNotificationParser {
         }
 
         // Pass kiosk command values (kiosk_set_brightness / kiosk_set_volume /
-        // kiosk_set_screensaver_mode) through to the client.
+        // kiosk_set_screensaver_mode / kiosk_set_keep_screen_on) through to the client.
         if let level = data["level"] {
             payload["level"] = level
         }
@@ -150,6 +150,10 @@ public struct LegacyNotificationParserImpl: LegacyNotificationParser {
 
         if let mode = data["mode"] {
             payload["mode"] = mode
+        }
+
+        if let enabled = data["enabled"] {
+            payload["enabled"] = enabled
         }
 
         if let actionData = data["action_data"] {
@@ -255,7 +259,7 @@ public struct LegacyNotificationParserImpl: LegacyNotificationParser {
             homeassistant["live_update"] = true
             for key in [
                 "tag", "critical_text", "progress", "progress_max", "chronometer",
-                "when", "when_relative",
+                "when", "when_relative", "timer_start",
                 NotificationPayloadKey.notificationIcon.rawValue,
                 NotificationPayloadKey.notificationIconColor.rawValue,
                 "background_color", "text_color", "progress_bar_color",

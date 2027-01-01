@@ -7,7 +7,10 @@ opening the app's **native** settings screen, which is what proves the external 
 end to end. An hour later it runs `Tests/UI/RestoredDeviceE2ETests.swift`, in a job of its own
 because every flow onboards from scratch on an erased simulator, and an hour after that
 `Tests/UI/MTLSOnboardingE2ETests.swift`, the same onboarding through a proxy that requires a client
-certificate (see [mTLS](#mtls) below). A manual run picks the flow through the `test` input.
+certificate (see [mTLS](#mtls) below), and at 08:00 `Tests/UI/ServerAlertsE2ETests.swift`, the security
+alerts (see [Security alerts](#security-alerts) below). Every Monday at 04:00 it also runs
+`Tests/UI/WidgetsE2ETests.swift`, every widget and control the app offers (see [Widgets](#widgets) below).
+A manual run picks the flow through the `test` input.
 
 ## The fixture
 
@@ -129,6 +132,51 @@ type into onboarding by hand on a simulator running on the same machine. This is
 has it easier than Android, whose emulators need an egress tunnel and a DNS override to reach the
 same instance.
 
+## Security alerts
+
+`Tests/UI/ServerAlertsE2ETests.swift` covers the alerts the app reads from
+`https://alerts.home-assistant.io/mobile.json`: after onboarding, a cold launch shows an alert that
+applies to the server's Core version as a toast and posts it as a notification once, the toast's
+link opens, a second launch shows it again until it is swiped away and a third does not, and Settings
+lists the alert, badged with the server, with its entry above the servers.
+
+The test does not read the published feed, whose alerts come and go and apply to whichever Core
+versions were affected. It builds its own, dated the day before, and hands it to the app as a `data:`
+URL through `-E2E_ALERTS_URL`, a launch argument only the fastlane-snapshot configuration honours:
+one admin-only alert for every Core since 2020.1, which the fixture's administrator always matches,
+and one for Core 2020.1 and older, which must never show.
+
+```bash
+bundle exec fastlane e2e test:ServerAlertsE2ETests
+```
+
+## Widgets
+
+`Tests/UI/WidgetsE2ETests.swift` uses every widget the way a person does: each test adds one from the
+gallery, sets it up in its editor, and taps it wherever it can be tapped. That covers the widgets of the
+Home Screen and of the Lock Screen, the custom widgets built in the app, and the controls of Control
+Center. A tap that runs something is checked against the entity's state on the server, and a tap that
+opens the app against what the app then shows.
+
+```bash
+bundle exec fastlane e2e test:WidgetsE2ETests
+```
+
+What the widgets show and control is defined at the end of `homeassistant/configuration.yaml`: a light,
+a switch, a fan and a cover that keep whatever state they are given, a script and an automation that
+count their runs, a scene, a button, a sensor and a camera. The rest is set up by the flow itself through
+Home Assistant's API, before the app first connects: a local calendar and its events, the to-do items,
+and an energy dashboard fed with imported statistics. `Tests/UI/E2EHomeAssistantAPI.swift` is that API,
+and `Tests/UI/E2ESpringboard.swift` drives the gallery, the editors, the Lock Screen and Control Center.
+
+Unlike the other flows, its tests share one onboarded simulator, each starting by removing what the one
+before left behind, so a widget that fails does not keep the others from being checked.
+
+A widget runs in the app's extension, which is not launched with the app's arguments. The flow passes
+`-E2E_SHARE_CONFIGURATION YES` to have the app store its configuration where the extension reads it.
+Without it the extension takes the build for a debug one and refreshes the server's token as a client the
+token was never issued to, which the server refuses for good.
+
 ## Keeping the fixture in sync
 
 Nothing enforces that this stays level with Android's copy, so when they regenerate theirs it drifts
@@ -142,8 +190,8 @@ for f in $(cd .github/e2e/homeassistant/.storage && ls); do curl -fsS "https://r
 
 ## When a run fails
 
-A failing nightly opens an issue titled "E2E: the nightly `<test>` is failing", one per flow,
-labelled `automated`, naming the step that failed and linking the run. Later failures are added to
+A failing nightly opens an issue titled "E2E: the nightly `<test>` is failing", one per flow ("weekly"
+for the widgets), labelled `automated`, naming the step that failed and linking the run. Later failures are added to
 that same issue as comments, and a closed one is reopened, so a bad week leaves one thread to read
 rather than seven issues. Only the scheduled run reports: a manual dispatch is usually someone working on the
 workflow itself. GitHub's own notification for a failing schedule reaches only whoever last edited
@@ -159,6 +207,10 @@ Recordings are kept for passing runs as well, through `uiTestingScreenshotsLifet
 [`Tests-UI.xctestplan`](../../Tests/UI/Tests-UI.xctestplan); Xcode would otherwise discard them on
 success. That is what the test plan exists for. It costs roughly 160 MB per run, so the artifact is
 kept for 14 days rather than the 90-day default.
+
+The widgets flow is the exception: it records over an hour, so it runs with
+[`Tests-UI-Widgets.xctestplan`](../../Tests/UI/Tests-UI-Widgets.xctestplan), which only keeps the
+recordings of the tests that fail.
 
 ## Notes
 

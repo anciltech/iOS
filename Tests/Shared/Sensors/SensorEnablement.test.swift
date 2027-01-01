@@ -281,6 +281,18 @@ class SensorEnablementTests: XCTestCase {
         XCTAssertTrue(isEnabledEverywhere(dynamicSensorID))
     }
 
+    /// The version that seeded first-time installs with defaults left them in their own state; they
+    /// keep what those defaults turned on and pick up nothing new.
+    func testAnInstallLeftByTheFirstRunDefaultsSeedsNoDynamicSensors() throws {
+        SensorEnablementStore.seedLegacyStateForTesting(disabledSensorIDs: [])
+        settingsStore.prefs.set("freshInstallAwaitingDynamicIDs", forKey: "sensorEnablementMigrationState")
+
+        try generateSensors(withUniqueIDs: [dynamicSensorID])
+
+        XCTAssertFalse(container.isEnabled(uniqueID: dynamicSensorID, for: server))
+        XCTAssertEqual(settingsStore.prefs.string(forKey: "sensorEnablementMigrationState"), "complete")
+    }
+
     func testDynamicSensorIDsTheUserHadDisabledStayOff() throws {
         SensorEnablementStore.seedLegacyStateForTesting(disabledSensorIDs: [dynamicSensorID])
 
@@ -424,6 +436,46 @@ class SensorEnablementTests: XCTestCase {
         container.resetSensorsForFirstRun()
 
         XCTAssertTrue(container.isEnabled(uniqueID: WebhookSensorId.storage.rawValue, for: server))
+    }
+
+    func testMacUpgradeKeepsNewlyAvailableKioskSensorsOffUntilOptIn() {
+        let previousCatalyst = Current.isCatalyst
+        Current.isCatalyst = true
+        defer { Current.isCatalyst = previousCatalyst }
+
+        SensorEnablementStore.seedLegacyStateForTesting(disabledSensorIDs: [])
+
+        XCTAssertTrue(isEnabledEverywhere(WebhookSensorId.storage.rawValue))
+        XCTAssertFalse(isEnabledEverywhere(WebhookSensorId.kioskMode.rawValue))
+        XCTAssertFalse(isEnabledEverywhere(WebhookSensorId.kioskScreensaver.rawValue))
+
+        // Explicit opt-in after the one-time Mac migration must stick.
+        container.setEnabled(true, forUniqueID: WebhookSensorId.kioskMode.rawValue, on: server)
+        XCTAssertTrue(container.isEnabled(uniqueID: WebhookSensorId.kioskMode.rawValue, for: server))
+        XCTAssertFalse(container.isEnabled(uniqueID: WebhookSensorId.kioskMode.rawValue, for: secondServer))
+    }
+
+    func testAlreadyMigratedMacAllowlistDropsInheritedKioskSensorsOnce() {
+        let previousCatalyst = Current.isCatalyst
+        defer { Current.isCatalyst = previousCatalyst }
+
+        // Simulate a prior Mac build that already ran the legacy->allowlist migration before
+        // `macKioskSensorsOptInApplied` existed, leaving inherited kiosk IDs in per-server allowlists.
+        Current.isCatalyst = false
+        SensorEnablementStore.seedLegacyStateForTesting(disabledSensorIDs: [])
+        XCTAssertTrue(isEnabledEverywhere(WebhookSensorId.kioskMode.rawValue))
+        XCTAssertTrue(isEnabledEverywhere(WebhookSensorId.kioskScreensaver.rawValue))
+
+        Current.isCatalyst = true
+
+        XCTAssertTrue(isEnabledEverywhere(WebhookSensorId.storage.rawValue))
+        XCTAssertFalse(isEnabledEverywhere(WebhookSensorId.kioskMode.rawValue))
+        XCTAssertFalse(isEnabledEverywhere(WebhookSensorId.kioskScreensaver.rawValue))
+
+        // Explicit opt-in after stripping stays enabled across subsequent lookups.
+        container.setEnabled(true, forUniqueID: WebhookSensorId.kioskScreensaver.rawValue, on: server)
+        XCTAssertTrue(container.isEnabled(uniqueID: WebhookSensorId.kioskScreensaver.rawValue, for: server))
+        XCTAssertFalse(container.isEnabled(uniqueID: WebhookSensorId.kioskScreensaver.rawValue, for: secondServer))
     }
 
     // MARK: - Helpers

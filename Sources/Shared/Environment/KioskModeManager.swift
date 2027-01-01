@@ -34,6 +34,16 @@ public final class KioskModeManager: ObservableObject {
         $isCameraOverlayVisible.eraseToAnyPublisher()
     }
 
+    /// Emits camera overlay visibility scoped to a single presenter/window source, so a camera shown in
+    /// one Mac window only suppresses the screensaver in that window while `isCameraOverlayVisible` keeps
+    /// the aggregate across all windows.
+    public func cameraOverlayVisiblePublisher(for source: ObjectIdentifier) -> AnyPublisher<Bool, Never> {
+        $visibleCameraOverlaySources
+            .map { $0.contains(source) }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
     /// Emits the current screensaver visibility and every subsequent change, so the kiosk screensaver
     /// sensor can report whether the screensaver is on screen.
     public var screensaverVisiblePublisher: AnyPublisher<Bool, Never> {
@@ -43,6 +53,20 @@ public final class KioskModeManager: ObservableObject {
     public func requestScreensaver(_ command: KioskScreensaverCommand) {
         screensaverCommandSubject.send(command)
     }
+
+    /// Emits each screen brightness set on purpose, before it is applied, so the screensaver can keep it
+    /// instead of dimming over it.
+    public var screenBrightnessCommandPublisher: AnyPublisher<CGFloat, Never> {
+        screenBrightnessCommandSubject.eraseToAnyPublisher()
+    }
+
+    #if os(iOS)
+    /// Sets the screen brightness on purpose, such as for `kiosk_set_brightness`. Call on the main queue.
+    public func setScreenBrightness(_ level: CGFloat) {
+        screenBrightnessCommandSubject.send(level)
+        Current.setScreenBrightness(level)
+    }
+    #endif
 
     public func setScreensaverMode(_ mode: KioskScreensaverMode) {
         do {
@@ -68,19 +92,84 @@ public final class KioskModeManager: ObservableObject {
         }
     }
 
+    /// Turning this off does not switch the display off: the system gets its idle timer back and
+    /// sleeps the display after the device's Auto-Lock interval.
+    public func setKeepScreenOn(_ keepScreenOn: Bool) {
+        do {
+            try Current.database().write { db in
+                var settings = try KioskSettings.fetchOne(db) ?? KioskSettings()
+                settings.keepScreenOn = keepScreenOn
+                try settings.insert(db, onConflict: .replace)
+            }
+        } catch {
+            Current.Log.error("Failed to set kiosk keep screen on: \(error)")
+        }
+    }
+
     public func setCameraOverlayVisible(_ visible: Bool) {
-        isCameraOverlayVisible = visible
+        var updated = visibleCameraOverlaySources
+        if visible {
+            updated.insert(defaultVisibilitySource)
+        } else {
+            updated.removeAll()
+        }
+        applyCameraOverlaySources(updated)
+    }
+
+    public func setCameraOverlayVisible(_ visible: Bool, source: ObjectIdentifier) {
+        var updated = visibleCameraOverlaySources
+        if visible {
+            updated.insert(source)
+        } else {
+            updated.remove(source)
+            updated.remove(defaultVisibilitySource)
+        }
+        applyCameraOverlaySources(updated)
+    }
+
+    private func applyCameraOverlaySources(_ updated: Set<ObjectIdentifier>) {
+        guard updated != visibleCameraOverlaySources else { return }
+        visibleCameraOverlaySources = updated
+        let nextVisible = !updated.isEmpty
+        if isCameraOverlayVisible != nextVisible {
+            isCameraOverlayVisible = nextVisible
+        }
     }
 
     /// Called by the screensaver controller whenever the screensaver is shown or dismissed.
     public func setScreensaverVisible(_ visible: Bool) {
-        isScreensaverVisible = visible
+        if visible {
+            visibleScreensaverSources.insert(defaultVisibilitySource)
+        } else {
+            visibleScreensaverSources.removeAll()
+        }
+        let nextVisible = !visibleScreensaverSources.isEmpty
+        if isScreensaverVisible != nextVisible {
+            isScreensaverVisible = nextVisible
+        }
+    }
+
+    public func setScreensaverVisible(_ visible: Bool, source: ObjectIdentifier) {
+        if visible {
+            visibleScreensaverSources.insert(source)
+        } else {
+            visibleScreensaverSources.remove(source)
+            visibleScreensaverSources.remove(defaultVisibilitySource)
+        }
+        let nextVisible = !visibleScreensaverSources.isEmpty
+        if isScreensaverVisible != nextVisible {
+            isScreensaverVisible = nextVisible
+        }
     }
 
     private let screensaverCommandSubject = PassthroughSubject<KioskScreensaverCommand, Never>()
+    private let screenBrightnessCommandSubject = PassthroughSubject<CGFloat, Never>()
     private var observation: AnyDatabaseCancellable?
     /// The kiosk `enabled` flag the sensor sync last saw, used to detect actual transitions.
     private var lastSyncedKioskEnabled: Bool
+    @Published private var visibleCameraOverlaySources = Set<ObjectIdentifier>()
+    private var visibleScreensaverSources = Set<ObjectIdentifier>()
+    private var defaultVisibilitySource: ObjectIdentifier { ObjectIdentifier(self) }
 
     public init() {
         let settings = (try? KioskSettings.current()) ?? KioskSettings()
@@ -115,6 +204,10 @@ public final class KioskModeManager: ObservableObject {
     private func syncKioskSensorsEnabled(with settings: KioskSettings) {
         guard settings.enabled != lastSyncedKioskEnabled else { return }
         lastSyncedKioskEnabled = settings.enabled
+
+        // On macOS, keep kiosk sensors under explicit per-server Settings -> Sensors controls so
+        // toggling kiosk mode does not silently turn sensors on or off for other servers.
+        guard !Current.isCatalyst else { return }
 
         let servers = Current.servers.all
         for sensorId in [WebhookSensorId.kioskBrightness, .kioskVolume, .kioskScreensaver] {

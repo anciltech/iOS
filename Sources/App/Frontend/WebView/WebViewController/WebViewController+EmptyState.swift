@@ -13,13 +13,20 @@ extension WebViewController {
             return .loggedOut
         }
         // A certificate problem is a dead end for retries and re-authentication alike: the handshake never
-        // completes, so whatever the connection state says, the way back in is importing a certificate.
+        // completes, so whatever the connection state says, the way back in is trusting the server's
+        // certificate or importing a client one. The server's comes first: until it is trusted, the server
+        // never gets to ask for a client certificate.
+        if untrustedServerTrust != nil {
+            return .serverCertificateUntrusted
+        }
         if let clientCertificateIssue {
             return WebViewEmptyStateStyle(clientCertificateIssue: clientCertificateIssue)
         }
         switch connectionState {
         case .authInvalid:
-            return .unauthenticated
+            return Current.api(for: server)?.tokenManager.isAnsweredByAnotherServer == true
+                ? .answeredByAnotherServer
+                : .unauthenticated
         case .connected, .loaded, .disconnected, .unknown:
             return .disconnected
         }
@@ -28,16 +35,10 @@ extension WebViewController {
     /// Shows the disconnected/unauthenticated empty state as a SwiftUI overlay in `HomeAssistantView` (via
     /// `overlayState`) rather than an alpha-animated subview, so app-level sheets can float over it.
     ///
-    /// While the scene is not active the disconnected variant is held back instead: nobody can see it, and
-    /// the usual reason the frontend is disconnected is the backgrounding itself (its socket died, or the
-    /// web content process was reclaimed, while the scene was away), which a frontend that is on screen
-    /// again recovers from in a moment. `handleSceneDidActivate()` gives it the grace period for that, so
-    /// the user coming back sees the frontend or the loader rather than an error that is already out of
-    /// date. Authentication and certificate problems are shown regardless: time does not fix those, and
-    /// the frontend has nothing to retry.
+    /// Off screen the disconnected variant waits for `handleSceneDidActivate()`, the others show at once.
     func showEmptyState() {
-        if !isSceneActive(frontendWindowScene), emptyStateStyle(for: connectionState) == .disconnected {
-            Current.Log.info("Deferring the disconnected empty state until the scene is active")
+        if !isFrontendOnScreen, emptyStateStyle(for: connectionState) == .disconnected {
+            Current.Log.info("Deferring the disconnected empty state until the frontend is on screen")
             isEmptyStateDeferredUntilActive = true
             return
         }
@@ -46,8 +47,9 @@ extension WebViewController {
             overlayState?.emptyState = makeEmptyStateContent()
         }
         // Automatic reconnection only makes sense for a connection that might come back on its own; a
-        // missing or refused certificate fails the same way every time until the user imports one.
-        if connectionState == .disconnected || connectionState == .unknown, clientCertificateIssue == nil {
+        // missing, refused or untrusted certificate fails the same way every time until the user acts on it.
+        if connectionState == .disconnected || connectionState == .unknown, clientCertificateIssue == nil,
+           untrustedServerTrust == nil {
             reconnectManager?.start { [weak self] in
                 self?.recoverDisconnectedFrontend()
             }
@@ -82,6 +84,7 @@ extension WebViewController {
         reconnectManager?.stop()
         // The next failed load re-derives it; the next successful one has nothing to derive.
         clientCertificateIssue = nil
+        untrustedServerTrust = nil
     }
 
     var shouldShowErrorDetailsButton: Bool {
@@ -99,7 +102,8 @@ extension WebViewController {
     }
 
     @objc func sceneDidActivate(_ notification: Notification) {
-        guard concernsFrontendScene(notification) else { return }
+        // A parked frontend is not back yet: `unparkFrontend()` does this once the web view is.
+        guard concernsFrontendScene(notification), !webViewParking.isParked else { return }
         handleSceneDidActivate()
     }
 
@@ -234,6 +238,8 @@ extension WebViewController {
     }
 
     func recoverDisconnectedFrontend() {
+        // The model's reconnect manager can still hold the recovery of a controller it has replaced.
+        guard !isRetired else { return }
         if let resetFrontendAction {
             resetFrontendAction()
         } else {
@@ -256,7 +262,7 @@ extension WebViewController {
             settingsAction: { [weak self] in self?.showSettingsViewController() },
             errorDetailsAction: { [weak self] in self?.presentLatestLoadErrorDetails() },
             reauthAction: { [weak self] urlType in self?.performReauthentication(using: urlType) },
-            clientCertificateAction: { [weak self] in self?.presentClientCertificateImport() },
+            certificateAction: { [weak self] in self?.resolveCertificateIssue() },
             dismissAction: { [weak self] in self?.hideEmptyState() }
         )
     }

@@ -72,9 +72,13 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
         Current.database = { database }
         let servers = FakeServerManager()
         Current.servers = servers
-        server = servers.addFake()
+        // A loopback address nothing listens on: a tap without a mock connection must not reach a
+        // real Home Assistant on the network.
+        var info = ServerInfo.fake()
+        info.connection.set(address: URL(string: "http://127.0.0.1:9"), for: .external)
+        server = servers.add(identifier: .init(rawValue: UUID().uuidString), serverInfo: info)
         navigator = FakeCarPlayNavigator()
-        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel())
+        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel(), minimumUpdateInterval: 0)
         sut.navigatorOverride = navigator
     }
 
@@ -235,7 +239,7 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
         let previousProvider = Current.magicItemProvider
         defer { Current.magicItemProvider = previousProvider }
         Current.magicItemProvider = { ConfirmationRequiredMagicItemProvider() }
-        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel())
+        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel(), minimumUpdateInterval: 0)
         connectAPI()
         let presenter = FakeCarPlayAlertPresenter()
         sut.alertPresenterOverride = presenter
@@ -391,7 +395,11 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
         let provider = NamingMagicItemProvider()
         provider.customization = customization
         Current.magicItemProvider = { provider }
-        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel(source: source), folder: folder)
+        sut = CarPlayQuickAccessTemplate(
+            viewModel: CarPlayQuickAccessViewModel(source: source),
+            folder: folder,
+            minimumUpdateInterval: 0
+        )
         sut.navigatorOverride = navigator
         sut.alertPresenterOverride = navigator
     }
@@ -461,6 +469,24 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
         XCTAssertEqual(addTile.elements.count, 1)
         CarPlayTestRows.tapImageRow(addTile, index: 7)
         XCTAssertTrue(navigator.pushedTemplates.isEmpty, "a tap outside the row's tiles does nothing")
+        CarPlayTestRows.tapImageRow(addTile, index: 0)
+        XCTAssertEqual(navigator.pushedTemplates.count, 1)
+    }
+
+    /// A configuration that cannot be read still leaves the tab usable: an empty grid offering to add.
+    func testAnUnreadableConfigurationShowsTheEmptyGrid() throws {
+        guard #available(iOS 26.0, *) else { return }
+        let broken = try DatabaseQueue()
+        Current.database = { broken }
+        let viewModel = CarPlayQuickAccessViewModel()
+        sut = CarPlayQuickAccessTemplate(viewModel: viewModel, minimumUpdateInterval: 0)
+        sut.navigatorOverride = navigator
+
+        viewModel.update()
+        drainMainQueue()
+
+        let addTile = try XCTUnwrap(imageRows().first)
+        XCTAssertEqual(addTile.elements.count, 1)
         CarPlayTestRows.tapImageRow(addTile, index: 0)
         XCTAssertEqual(navigator.pushedTemplates.count, 1)
     }
@@ -540,6 +566,22 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
         CarPlayTestRows.tapImageRow(footerTiles, index: 1)
         XCTAssertEqual(navigator.pushedTemplates.count, 3)
         drainMainQueue()
+    }
+
+    func testItemsForTheSameEntityGetTheirOwnRows() {
+        var first = item(id: "light.kitchen", type: .entity)
+        first.displayText = "Kitchen (first)"
+        var second = item(id: "light.kitchen", type: .entity)
+        second.displayText = "Kitchen (second)"
+        makeSut()
+        for _ in 0 ..< 2 {
+            sut.updateList(for: [first, second], layout: .list, showAddEditButtons: false)
+            drainMainQueue()
+        }
+
+        let rendered = listRows()
+        XCTAssertEqual(rendered.map(\.text), ["Kitchen (first)", "Kitchen (second)"])
+        XCTAssertNotIdentical(rendered.first, rendered.last)
     }
 
     func testFolderRowsOpenTheirContentsAndStayCurrent() throws {
@@ -629,6 +671,90 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
         XCTAssertEqual(listRows().count, 1)
     }
 
+    /// CarPlay compresses an image again each time it is set, also when it is the same.
+    func testAStateOnlyRedrawsWhatItChanges() throws {
+        let rendered = rows(for: [
+            item(id: "sensor.a", type: .entity),
+            item(id: "sensor.b", type: .entity),
+        ])
+        try seedState(entityId: "sensor.a", state: "1")
+        drainMainQueue()
+        let images = rendered.map(\.image)
+        let before = rendered.map(\.detailText)
+
+        try seedState(entityId: "sensor.a", state: "2")
+        drainMainQueue()
+
+        XCTAssertNotEqual(rendered[0].detailText, before[0])
+        XCTAssertEqual(rendered[1].detailText, before[1])
+        XCTAssertIdentical(rendered[0].image, images[0])
+        XCTAssertIdentical(rendered[1].image, images[1])
+    }
+
+    func testAStateOnlyRedrawsItsOwnTile() throws {
+        guard #available(iOS 26.0, *) else { return }
+        let items = [item(id: "sensor.a", type: .entity), item(id: "sensor.b", type: .entity)]
+        sut.updateList(for: items, layout: .grid, showAddEditButtons: false)
+        try seedState(entityId: "sensor.a", state: "1")
+        drainMainQueue()
+        let row = try XCTUnwrap(imageRows().first)
+        let before = row.elements
+
+        try seedState(entityId: "sensor.a", state: "2")
+        drainMainQueue()
+
+        XCTAssertIdentical(imageRows().first, row)
+        XCTAssertNotIdentical(row.elements[0], before[0])
+        XCTAssertIdentical(row.elements[1], before[1])
+    }
+
+    func testAHiddenTabIsDrawnOnceItIsOpened() throws {
+        let items = [item(id: "sensor.a", type: .entity)]
+        try save(CarPlayConfig(quickAccessItems: items, quickAccessLayout: .list))
+        sut = CarPlayQuickAccessTemplate(
+            viewModel: CarPlayQuickAccessViewModel(),
+            minimumUpdateInterval: 0,
+            isOpened: false
+        )
+        sut.updateList(for: items, layout: .list, showAddEditButtons: false)
+        try seedState(entityId: "sensor.a", state: "1")
+        drainMainQueue()
+        XCTAssertTrue(sut.template.sections.isEmpty)
+
+        sut.templateWillAppear(template: sut.template)
+        drainMainQueue()
+        let row = try XCTUnwrap(listRows().first)
+        let before = row.detailText
+
+        sut.templateWillDisappear(template: sut.template)
+        try seedState(entityId: "sensor.a", state: "2")
+        drainMainQueue()
+        XCTAssertEqual(row.detailText, before)
+
+        sut.templateWillAppear(template: sut.template)
+        XCTAssertNotEqual(row.detailText, before)
+        drainMainQueue()
+    }
+
+    /// Turning a group of lights on sends a state for each of them.
+    func testStatesInABurstAreDrawnTogether() throws {
+        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel(), minimumUpdateInterval: 0.3)
+        _ = rows(for: [item(id: "sensor.a", type: .entity)])
+        waitUntil { !listRows().isEmpty }
+        let row = try XCTUnwrap(listRows().first)
+        var shown: [String?] = []
+        let observation = row.observe(\.detailText) { row, _ in shown.append(row.detailText) }
+        defer { observation.invalidate() }
+        let before = row.detailText
+
+        for state in 1 ... 20 {
+            try seedState(entityId: "sensor.a", state: "\(state)")
+        }
+        XCTAssertEqual(row.detailText, before, "nothing is drawn while the states arrive")
+        waitUntil { row.detailText?.contains("20") == true }
+        XCTAssertLessThan(shown.count, 5)
+    }
+
     func testTheExecutingSubtitleClearsAfterItsMinimumDuration() throws {
         connectAPI()
         let rendered = rows(for: [item(id: "light.kitchen", type: .entity)])
@@ -667,6 +793,26 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
         XCTAssertTrue(navigator.pushedTemplates.isEmpty)
     }
 
+    /// Assist tiles in the grid describe their pipeline, and one whose server is gone starts nothing.
+    func testAnAssistTileWhoseServerIsGoneStartsNothing() throws {
+        guard #available(iOS 26.0, *) else { return }
+        // Only the orphan is listed: tapping a reachable Assist tile would start a real session.
+        let orphan = MagicItem(id: "pipeline", serverId: "gone", type: .assistPipeline)
+        makeSut()
+        sut.updateList(for: [orphan], layout: .grid, showAddEditButtons: false)
+        drainMainQueue()
+
+        let tiles = try XCTUnwrap(imageRows().first)
+        let subtitles = tiles.elements.map { ($0 as? CPListImageRowItemCondensedElement)?.subtitle }
+        XCTAssertEqual(subtitles, [L10n.Widgets.Action.Name.assist])
+
+        CarPlayTestRows.tapImageRow(tiles, index: 0)
+        drainMainQueue()
+
+        XCTAssertTrue(navigator.pushedTemplates.isEmpty)
+        XCTAssertTrue(navigator.presentedTemplates.isEmpty)
+    }
+
     func testAClimateRowOpensItsControlScreenAndForwardsEvents() throws {
         try seedState(entityId: "climate.hall", state: "heat")
         let rendered = rows(for: [item(id: "climate.hall", type: .entity)])
@@ -697,7 +843,7 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
 
     func testCancellingARunConfirmationRunsNothing() throws {
         Current.magicItemProvider = { ConfirmationRequiredMagicItemProvider() }
-        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel())
+        sut = CarPlayQuickAccessTemplate(viewModel: CarPlayQuickAccessViewModel(), minimumUpdateInterval: 0)
         connectAPI()
         let presenter = FakeCarPlayAlertPresenter()
         sut.alertPresenterOverride = presenter
@@ -759,11 +905,14 @@ final class CarPlayQuickAccessTemplateTests: XCTestCase {
     }
 
     func testTheBuildersMakeTheQuickAccessAndFolderTabs() {
-        let quickAccess = CarPlayQuickAccessTemplate.build()
+        let quickAccess = CarPlayQuickAccessTemplate.build(isOpened: true)
         XCTAssertEqual(quickAccess.template.tabTitle, L10n.CarPlay.Navigation.Tab.quickAccess)
 
         let folder = MagicItem(id: "f", serverId: serverId, type: .folder, displayText: "Errands")
-        XCTAssertEqual(CarPlayQuickAccessTemplate.buildFolderTab(folder: folder).template.tabTitle, "Errands")
+        XCTAssertEqual(
+            CarPlayQuickAccessTemplate.buildFolderTab(folder: folder, isOpened: true).template.tabTitle,
+            "Errands"
+        )
     }
 
     /// Grid tiles (item and Add/Edit) of a released template do nothing either.

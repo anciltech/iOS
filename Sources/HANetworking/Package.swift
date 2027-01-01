@@ -5,7 +5,7 @@ import PackageDescription
 // implementation of "how we reach Home Assistant".
 //
 // PHASE 1 (now): a normal (static) library, linked ONLY into the two `Shared` framework targets — the
-// same safe pattern as HAModels/HAIconic/HADesignSystem. Its code is absorbed into `Shared.framework`,
+// same safe pattern as HAModels/HAIconicKit/HADesignSystemKit. Its code is absorbed into `Shared.framework`,
 // so every `import Shared` consumer resolves the symbols with no per-target linking. No duplication,
 // because it lives in exactly one image (Shared) per process.
 //
@@ -35,7 +35,7 @@ let package = Package(
         .package(url: "https://github.com/Alamofire/Alamofire.git", exact: "5.12.2"),
         .package(url: "https://github.com/tristanhimmelman/ObjectMapper.git", exact: "4.4.3"),
         .package(url: "https://github.com/home-assistant/HAKit.git", exact: "0.4.21"),
-        .package(url: "https://github.com/groue/GRDB.swift.git", exact: "7.12.0"),
+        .package(url: "https://github.com/groue/GRDB.swift.git", exact: "7.12.1"),
         .package(url: "https://github.com/kishikawakatsumi/KeychainAccess.git", exact: "4.2.2"),
         .package(path: "../HAModels"),
     ],

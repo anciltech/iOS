@@ -203,6 +203,18 @@ class LocalPushManagerTests: XCTestCase {
         XCTAssertTrue(sub.cancellable.wasCancelled)
     }
 
+    func testWithoutAnAPIThereIsNoSubscriptionToCancel() {
+        api.server.info.connection.set(address: nil, for: .external)
+        api.server.info.connection.set(address: nil, for: .internal)
+        api.server.info.connection.cloudhookURL = nil
+        api.server.info.connection.set(address: nil, for: .remoteUI)
+
+        setUpManager(webhookID: "webhook1")
+        manager.invalidate()
+
+        XCTAssertTrue(apiConnection.pendingSubscriptions.isEmpty)
+    }
+
     func testEventSuccessfullyAddedWithoutConfirmId() throws {
         setUpManager(webhookID: "webhook1")
 
@@ -591,6 +603,7 @@ class LocalPushManagerTests: XCTestCase {
                 "text_color": "#FFFFFF",
                 "progress_bar_color": "#03A9F4",
                 "progress_bar_direction": "decreasing",
+                "timer_start": 1_796_407_200,
                 "relevance_score": 0.7,
             ],
         ]))
@@ -601,6 +614,7 @@ class LocalPushManagerTests: XCTestCase {
         XCTAssertEqual(ha["text_color"] as? String, "#FFFFFF")
         XCTAssertEqual(ha["progress_bar_color"] as? String, "#03A9F4")
         XCTAssertEqual(ha["progress_bar_direction"] as? String, "decreasing")
+        XCTAssertEqual(ha["timer_start"] as? Int, 1_796_407_200)
         XCTAssertEqual(ha["notification_icon_color"] as? String, "#FF0000")
         XCTAssertEqual(ha["relevance_score"] as? Double, 0.7)
     }
@@ -789,6 +803,123 @@ class LocalPushManagerTests: XCTestCase {
         XCTAssertEqual(requests.first?.identifier, NotificationIdentifier.localPushStateChanged.rawValue)
         XCTAssertEqual(requests.first?.content.title, "on")
         XCTAssertEqual(requests.first?.content.body, "body")
+    }
+
+    func testDelegateSuppressionSkipsSchedulingAndAttachmentLookupAndConfirmsReceipt() throws {
+        setUpManager(webhookID: "webhook1")
+        let spy = SpyLocalPushDelegate(shouldSuppress: true)
+        manager.delegate = spy
+
+        let sub = try XCTUnwrap(apiConnection.pendingSubscriptions.first)
+
+        // Event with confirm ID: skipped scheduling/attachments, confirmed receipt.
+        sub.handler(sub.cancellable, .dictionary([
+            "message": "kiosk_show_screensaver",
+            "hass_confirm_id": "confirm-kiosk-1",
+            "data": [
+                "tag": "kiosk-tag-1",
+            ],
+        ]))
+
+        // Event without confirm ID: skipped scheduling/attachments, no extra confirm request.
+        sub.handler(sub.cancellable, .dictionary([
+            "message": "kiosk_set_brightness",
+            "data": [
+                "tag": "kiosk-tag-2",
+            ],
+        ]))
+
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async(execute: drained.fulfill)
+        waitForExpectations(timeout: 10.0)
+
+        XCTAssertEqual(spy.suppressedIdentifiers, ["kiosk-tag-1", "kiosk-tag-2"])
+        XCTAssertTrue(attachmentManager.contentRequests.isEmpty)
+        XCTAssertTrue(added.isEmpty)
+
+        let confirms = apiConnection.pendingRequests.filter {
+            $0.request.type == "mobile_app/push_notification_confirm"
+        }
+        XCTAssertEqual(confirms.count, 1)
+        XCTAssertEqual(confirms.first?.request.data["webhook_id"] as? String, "webhook1")
+        XCTAssertEqual(confirms.first?.request.data["confirm_id"] as? String, "confirm-kiosk-1")
+    }
+
+    func testDelegateAllowingNotificationContinuesNormalScheduling() throws {
+        setUpManager(webhookID: "webhook1")
+        let spy = SpyLocalPushDelegate(shouldSuppress: false)
+        manager.delegate = spy
+
+        let attachmentExpectation = expectation(description: "contentRequestsChanged")
+        attachmentManager.contentRequestsChanged = {
+            attachmentExpectation.fulfill()
+        }
+
+        let sub = try XCTUnwrap(apiConnection.pendingSubscriptions.first)
+        sub.handler(sub.cancellable, .dictionary([
+            "message": "Motion detected",
+            "hass_confirm_id": "confirm-normal-1",
+            "data": [
+                "tag": "normal-tag-1",
+            ],
+        ]))
+
+        waitForExpectations(timeout: 10.0)
+        XCTAssertEqual(spy.suppressedIdentifiers, ["normal-tag-1"])
+
+        let contentRequest = try XCTUnwrap(attachmentManager.contentRequests.first)
+        contentRequest.1(contentRequest.0)
+
+        let addedExpectation = expectation(description: "addedChanged")
+        addedChanged = {
+            addedExpectation.fulfill()
+        }
+        waitForExpectations(timeout: 10.0)
+
+        let scheduled = try XCTUnwrap(added.first)
+        XCTAssertEqual(scheduled.0.identifier, "normal-tag-1")
+        XCTAssertEqual(scheduled.0.content.body, "Motion detected")
+        scheduled.1.fulfill(())
+    }
+
+    func testDefaultDelegateDoesNotSuppressNotification() {
+        setUpManager(webhookID: "webhook1")
+        let delegate = DefaultLocalPushDelegate()
+        let content = UNMutableNotificationContent()
+        content.body = "kiosk_show_screensaver"
+        XCTAssertFalse(
+            delegate.localPushManager(manager, shouldSuppressNotification: content, identifier: "default-1")
+        )
+    }
+
+    private final class DefaultLocalPushDelegate: LocalPushManagerDelegate {
+        func localPushManager(
+            _ manager: LocalPushManager,
+            didReceiveRemoteNotification userInfo: [AnyHashable: Any]
+        ) {}
+    }
+
+    private final class SpyLocalPushDelegate: LocalPushManagerDelegate {
+        let shouldSuppress: Bool
+        private(set) var suppressedIdentifiers: [String] = []
+
+        init(shouldSuppress: Bool) {
+            self.shouldSuppress = shouldSuppress
+        }
+
+        func localPushManager(
+            _ manager: LocalPushManager,
+            didReceiveRemoteNotification userInfo: [AnyHashable: Any]
+        ) {}
+
+        func localPushManager(
+            _ manager: LocalPushManager,
+            shouldSuppressNotification content: UNNotificationContent,
+            identifier: String
+        ) -> Bool {
+            suppressedIdentifiers.append(identifier)
+            return shouldSuppress
+        }
     }
 }
 

@@ -16,6 +16,69 @@ struct BarcodeScannerModelTests {
         }
     }
 
+    private final class FakeConnection: VideoOrientationConnection, VideoRotationConnection {
+        let isVideoOrientationSupported: Bool
+        var videoOrientation = AVCaptureVideoOrientation.landscapeRight
+        var videoRotationAngle: CGFloat = 0
+
+        init(isVideoOrientationSupported: Bool) {
+            self.isVideoOrientationSupported = isVideoOrientationSupported
+        }
+
+        func isVideoRotationAngleSupported(_ videoRotationAngle: CGFloat) -> Bool {
+            isVideoOrientationSupported
+        }
+    }
+
+    @MainActor
+    private final class ImmediateTransitionCoordinator: NSObject, UIViewControllerTransitionCoordinator {
+        let isAnimated = false
+        let presentationStyle = UIModalPresentationStyle.none
+        let initiallyInteractive = false
+        let isInterruptible = false
+        let isInteractive = false
+        let isCancelled = false
+        let transitionDuration: TimeInterval = 0
+        let percentComplete: CGFloat = 1
+        let completionVelocity: CGFloat = 1
+        let completionCurve = UIView.AnimationCurve.linear
+        let containerView = UIView()
+        let targetTransform = CGAffineTransform.identity
+
+        func viewController(forKey key: UITransitionContextViewControllerKey) -> UIViewController? {
+            nil
+        }
+
+        func view(forKey key: UITransitionContextViewKey) -> UIView? {
+            nil
+        }
+
+        func animate(
+            alongsideTransition animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,
+            completion: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?
+        ) -> Bool {
+            animation?(self)
+            completion?(self)
+            return true
+        }
+
+        func animateAlongsideTransition(
+            in view: UIView?,
+            animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,
+            completion: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?
+        ) -> Bool {
+            animate(alongsideTransition: animation, completion: completion)
+        }
+
+        func notifyWhenInteractionEnds(
+            _ handler: @escaping (any UIViewControllerTransitionCoordinatorContext) -> Void
+        ) {}
+
+        func notifyWhenInteractionChanges(
+            _ handler: @escaping (any UIViewControllerTransitionCoordinatorContext) -> Void
+        ) {}
+    }
+
     @Test func everySymbologyHasItsFrontendName() {
         let expected: [AVMetadataObject.ObjectType: String] = [
             .codabar: "codabar",
@@ -51,17 +114,131 @@ struct BarcodeScannerModelTests {
     }
 
     /// The simulator has no camera: the flashlight and stop calls have nothing to act on, and the
-    /// rect of interest is still derived from the screen size.
+    /// scan area has no picture to be a part of.
     @Test func theCameraIsInertWithoutACaptureDevice() {
         let model = BarcodeScannerDataModel()
         model.toggleFlashlight()
         model.turnOffFlashlight()
-        model.camera.screenSize = CGSize(width: 390, height: 844)
-        model.camera.screenSize = nil
+        model.camera.scanArea = BarcodeScannerScanArea(
+            viewSize: CGSize(width: 390, height: 844),
+            square: CGRect(x: 35, y: 262, width: 320, height: 320)
+        )
         #expect(!model.camera.isRunning)
         model.camera.isPreviewPaused = true
         model.stop()
         #expect(!model.camera.isRunning)
+    }
+
+    @Test func theCameraFollowsTheInterfaceOrientation() async {
+        let model = BarcodeScannerDataModel()
+        defer { model.stop() }
+        let initial = await model.camera.currentVideoOrientation
+        #expect(initial == .portrait)
+
+        model.camera.updateVideoOrientation(for: .landscapeLeft)
+        let rotated = await model.camera.currentVideoOrientation
+        #expect(rotated == .landscapeLeft)
+
+        model.camera.updateVideoOrientation(for: .unknown)
+        let afterUnknown = await model.camera.currentVideoOrientation
+        #expect(afterUnknown == .landscapeLeft)
+
+        model.camera.updateVideoOrientation(for: .portraitUpsideDown)
+        let flipped = await model.camera.currentVideoOrientation
+        #expect(flipped == .portraitUpsideDown)
+    }
+
+    @Test(arguments: [false, true])
+    func theConnectionRotatesOnlyWhenItSupportsIt(_ supported: Bool) {
+        let connection = FakeConnection(isVideoOrientationSupported: supported)
+
+        connection.setVideoOrientationIfSupported(.portrait)
+
+        #expect(connection.videoOrientation == (supported ? .portrait : .landscapeRight))
+    }
+
+    @Test(arguments: [false, true])
+    func theConnectionTurnsOnlyByAnAngleItSupports(_ supported: Bool) {
+        let connection = FakeConnection(isVideoOrientationSupported: supported)
+
+        connection.setVideoRotationAngleIfSupported(180)
+
+        #expect(connection.videoRotationAngle == (supported ? 180 : 0))
+    }
+
+    /// The interface orientation is only gone by until the system says how far to turn the picture.
+    @Test func theSystemsAngleComesBeforeTheInterfaceOrientation() async {
+        let model = BarcodeScannerDataModel()
+        defer { model.stop() }
+        let initial = await model.camera.currentVideoRotationAngle
+        #expect(initial == 90)
+
+        let angles: [(UIInterfaceOrientation, CGFloat)] = [
+            (.landscapeRight, 0), (.landscapeLeft, 180), (.portraitUpsideDown, 270),
+        ]
+        for (orientation, angle) in angles {
+            model.camera.updateVideoOrientation(for: orientation)
+            let turned = await model.camera.currentVideoRotationAngle
+            #expect(turned == angle)
+        }
+
+        model.camera.updateVideoRotationAngle(180)
+        model.camera.updateVideoOrientation(for: .portrait)
+        let told = await model.camera.currentVideoRotationAngle
+        #expect(told == 180)
+    }
+
+    @Test func theSessionIsNotConfiguredWithoutACaptureDevice() async {
+        let camera = BarcodeScannerCamera()
+        var configured: Bool?
+
+        camera.configureCaptureSession { configured = $0 }
+
+        #expect(configured == false)
+        #expect(!camera.isRunning)
+        let orientation = await camera.currentVideoOrientation
+        #expect(orientation == .portrait)
+    }
+
+    @Test func theScannerKeepsTheCameraOrientationWithoutAWindow() async {
+        let host = BarcodeScannerHostingController(rootView: BarcodeScannerView(
+            title: "Scan",
+            description: "Point at a code",
+            incomingMessageId: 1
+        ))
+        let camera = host.rootView.cameraDataModel.camera
+        defer { host.rootView.cameraDataModel.stop() }
+        camera.updateVideoOrientation(for: .landscapeRight)
+
+        host.viewIsAppearing(false)
+        host.viewWillTransition(to: CGSize(width: 390, height: 844), with: ImmediateTransitionCoordinator())
+
+        #expect(host.supportedInterfaceOrientations == .portrait)
+        let unchanged = await camera.currentVideoOrientation
+        #expect(unchanged == .landscapeRight)
+    }
+
+    /// Without a camera to ask about, the interface orientation still says how to turn the picture.
+    @Test func theScannerGoesByTheInterfaceOrientationWithoutACamera() async throws {
+        let host = BarcodeScannerHostingController(rootView: BarcodeScannerView(
+            title: "Scan",
+            description: "Point at a code",
+            incomingMessageId: 1
+        ))
+        let camera = host.rootView.cameraDataModel.camera
+        camera.authorizationStatus = { .denied }
+        defer { host.rootView.cameraDataModel.stop() }
+        camera.updateVideoOrientation(for: .landscapeRight)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        host.viewIsAppearing(false)
+
+        let orientation = await camera.currentVideoOrientation
+        #expect(orientation == .portrait)
     }
 
     @Test func theViewModelForwardsResultsToTheFrontend() {
@@ -83,7 +260,6 @@ struct BarcodeScannerModelTests {
             model.viewfinderImage = Image(uiImage: image)
         }
         let host = UIHostingController(rootView: BarcodeScannerCameraView(
-            screenSize: CGSize(width: 390, height: 844),
             model: model,
             shouldStartCamera: false
         ))

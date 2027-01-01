@@ -18,6 +18,11 @@ import Foundation
     var screens: [MacBridgeScreen] { get }
     var screensWillChangeNotification: Notification.Name { get }
 
+    /// Whether at least part of one of the app's windows is on screen, which a fully covered one is not.
+    var hasVisibleWindow: Bool { get }
+    /// Posted to the default notification center when a window starts or stops being on screen.
+    var windowVisibilityDidChangeNotification: Notification.Name { get }
+
     var frontmostApplication: MacBridgeRunningApplication? { get }
     var frontmostApplicationDidChangeNotification: Notification.Name { get }
 
@@ -35,6 +40,15 @@ import Foundation
 
     func setLoginItem(forBundleIdentifier: String, enabled: Bool) -> Bool
     func isLoginItemEnabled(forBundleIdentifier identifier: String) -> Bool
+
+    /// Relaunches the app after macOS replaces its bundle (TestFlight or App Store background update),
+    /// restoring whether a window was visible. Returns `false` when the watcher could not be started.
+    func startUpdateRelauncher() -> Bool
+
+    /// Installs a local in-process key-down monitor (no Accessibility permission required) and returns
+    /// an opaque token to remove with `removeEventMonitor(_:)`.
+    func addLocalKeyDownMonitor(_ handler: @escaping () -> Void) -> AnyObject?
+    func removeEventMonitor(_ monitor: AnyObject)
 }
 
 @objc(MacBridgeStatusItemCallbackInfo) public protocol MacBridgeStatusItemCallbackInfo {

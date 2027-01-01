@@ -123,7 +123,7 @@ public class AppEnvironment {
         }
 
         HAGlobal.log = { level, log in
-            let string = "WebSocket: \(log.replacingOccurrences(of: "\n", with: " "))"
+            let string = "WebSocket: \(LogRedaction.redactWebSocket(log).replacingOccurrences(of: "\n", with: " "))"
 
             switch level {
             case .info: Current.Log.info(string)
@@ -134,6 +134,8 @@ public class AppEnvironment {
 
     init() {
         _ = Self.installProcessWideLogging
+
+        Self.shareEndToEndConfiguration(from: .standard, in: UserDefaults(suiteName: AppConstants.AppGroupID)!)
 
         // Lets the end-to-end tests relaunch as another device; only honored in their configuration.
         if isFastlaneSnapshot,
@@ -187,10 +189,13 @@ public class AppEnvironment {
             ))
             Current.modelManager.unsubscribe()
             Current.api(for: server)?.connection.disconnect()
+            #if os(watchOS)
+            server.endWatchSession()
+            #endif
             Current.onboardingObservation.needed(.unauthenticated(server.identifier.rawValue, statusCode))
         }
 
-        // Point the HADesignSystem package's injected environment at the app's localized strings and
+        // Point the HADesignSystemKit package's injected environment at the app's localized strings and
         // constants. Like HANetworking, the package can't import Shared (cycle), so it reads these
         // through `HADesignSystemEnvironment`.
         HADesignSystemEnvironment.current.strings = with(.init()) {
@@ -213,6 +218,9 @@ public class AppEnvironment {
             $0.enterCodeManually = L10n.Component.QrScanner.manualInput
             $0.submit = L10n.Component.QrScanner.submit
             $0.allDay = L10n.Component.Calendar.allDay
+            $0.previousMonth = L10n.Component.CalendarMonth.previousMonth
+            $0.nextMonth = L10n.Component.CalendarMonth.nextMonth
+            $0.calendarDayHasEvents = L10n.Component.CalendarMonth.hasEvents
             $0.showMore = L10n.Component.Distribution.showMore
             $0.showLess = L10n.Component.Distribution.showLess
             $0.previousTrack = L10n.Component.MediaControl.previous
@@ -264,8 +272,33 @@ public class AppEnvironment {
             $0.sceneActivate = L10n.Component.Scene.activate
             $0.vacuumCleaning = L10n.Component.Vacuum.cleaning
             $0.vacuumByArea = L10n.Component.Vacuum.byArea
+            $0.showPassword = L10n.Component.Form.showPassword
+            $0.hidePassword = L10n.Component.Form.hidePassword
+            $0.add = L10n.Component.Form.add
+            $0.search = L10n.Component.Form.search
+            $0.noMatchingItems = L10n.Component.Form.noMatchingItems
+            // A format the component fills in with what was typed.
+            $0.useCustomValue = L10n.Component.Form.useCustomValue("%@")
         }
         HADesignSystemEnvironment.current.reportIssueURL = AppConstants.WebURLs.issues
+        #if os(iOS)
+        // The design system's controls are felt through the app's own generator, which a test
+        // can replace.
+        HADesignSystemEnvironment.current.playHaptic = { haptic in
+            switch haptic {
+            case .tap, .toggle: Current.impactFeedback.impactOccurred(style: .light)
+            case .step: Current.impactFeedback.selectionChanged()
+            case .limit: Current.impactFeedback.impactOccurred(style: .rigid)
+            case .success: Current.impactFeedback.notificationOccurred(.success)
+            case .failure: Current.impactFeedback.notificationOccurred(.error)
+            case .warning: Current.impactFeedback.notificationOccurred(.warning)
+            }
+        }
+        // Readied when a touch goes down, so that the haptic is felt as the tap ends.
+        HADesignSystemEnvironment.current.prepareHaptics = {
+            Current.impactFeedback.prepare()
+        }
+        #endif
 
         (crashReporter as? CrashReporterImpl)?.setup()
         (servers as? ServerManagerImpl)?.setup()
@@ -632,7 +665,23 @@ public class AppEnvironment {
         #endif
     }()
 
-    private let isFastlaneSnapshot = UserDefaults(suiteName: AppConstants.AppGroupID)!.bool(forKey: "FASTLANE_SNAPSHOT")
+    private let isFastlaneSnapshot = UserDefaults(suiteName: AppConstants.AppGroupID)!
+        .bool(forKey: AppEnvironment.fastlaneSnapshotKey)
+
+    static let fastlaneSnapshotKey = "FASTLANE_SNAPSHOT"
+    /// The launch argument the end-to-end tests pass (`-E2E_SHARE_CONFIGURATION YES`) to have the app's
+    /// extensions run in their configuration as well.
+    static let e2eShareConfigurationKey = "E2E_SHARE_CONFIGURATION"
+
+    /// An extension is not launched with the app's arguments, so it takes a build the end-to-end tests
+    /// run for a debug one, and refreshes the server's token as a client the token was never issued to.
+    /// When the tests ask, their configuration is stored in the app group, where an extension reads it.
+    static func shareEndToEndConfiguration(from arguments: UserDefaults, in group: UserDefaults) {
+        guard arguments.bool(forKey: fastlaneSnapshotKey), arguments.bool(forKey: e2eShareConfigurationKey) else {
+            return
+        }
+        group.set(true, forKey: fastlaneSnapshotKey)
+    }
 
     /// A client certificate the end-to-end tests hand to onboarding in place of the file picker,
     /// which a UI test cannot drive; only honored in their configuration.
@@ -671,13 +720,21 @@ public class AppEnvironment {
         }
     }
 
-    public var Log: XCGLogger = {
-        if NSClassFromString("XCTest") != nil {
+    public var Log: XCGLogger = AppEnvironment.makeLogger(runningTests: NSClassFromString("XCTest") != nil)
+
+    /// A verbose console logger in tests; outside them, `makeAppLogger()`.
+    static func makeLogger(runningTests: Bool) -> XCGLogger {
+        if runningTests {
             let logger = XCGLogger()
             logger.outputLevel = .verbose
             return logger
         }
+        return makeAppLogger()
+    }
 
+    /// The logger outside tests: the console in debug builds, plus a rotating file in the app group's
+    /// logs directory.
+    static func makeAppLogger() -> XCGLogger {
         // Create a logger object with no destinations
         let log = XCGLogger(identifier: "advancedLogger", includeDefaultDestinations: false)
 
@@ -698,6 +755,14 @@ public class AppEnvironment {
             $0.showDate = true
         })
         #endif
+
+        // Before the file is opened: what an earlier version wrote into it goes with it.
+        LogRedactionUpgrade.removeEarlierDiagnostics(
+            isEnabled: LogRedaction.isEnabled,
+            defaults: UserDefaults(suiteName: AppConstants.AppGroupID),
+            logsDirectory: AppConstants.LogsDirectory,
+            clientEventsFile: AppConstants.clientEventsFile
+        )
 
         let logPath = AppConstants.LogsDirectory.appendingPathComponent(
             ProcessInfo.processInfo.processName + ".txt",
@@ -737,7 +802,7 @@ public class AppEnvironment {
         log.logAppDetails()
 
         return log
-    }()
+    }
 
     /// Wrapper around CMMotionActivityManager
     public struct Motion {

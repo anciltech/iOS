@@ -1,6 +1,6 @@
 import Foundation
 import GRDB
-import HADesignSystem
+import HADesignSystemKit
 import HAKit
 import SFSafeSymbols
 import SwiftUI
@@ -41,10 +41,6 @@ public enum AppDatabaseUpdaterUserInfo {
 }
 
 final class AppDatabaseUpdater: AppDatabaseUpdaterProtocol {
-    enum UpdateError: Error {
-        case noAPI
-    }
-
     private enum DatabaseUpdatePhase {
         case entities
         case devices
@@ -604,6 +600,7 @@ final class AppDatabaseUpdater: AppDatabaseUpdaterProtocol {
             server: server,
             failureText: "Failed to fetch device registry"
         ) else { return }
+        RegistrationOwnership.correctDeviceID(for: server, from: registryEntries)
         await saveDeviceRegistry(registryEntries, serverId: server.identifier.rawValue)
     }
 

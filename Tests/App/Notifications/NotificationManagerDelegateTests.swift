@@ -35,6 +35,12 @@ struct NotificationManagerDelegateTests {
         }
     }
 
+    private final class CancelledPushActionAPI: HomeAssistantAPI {
+        override func handlePushAction(for info: PushActionInfo) -> Promise<Void> {
+            Promise(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        }
+    }
+
     private struct World {
         let manager: NotificationManager
         let dispatcher: MockLocalNotificationDispatcher
@@ -180,6 +186,17 @@ struct NotificationManagerDelegateTests {
         }
     }
 
+    /// The toast shows a security alert while the app is open, so its notification skips the banner.
+    @Test func aSecurityAlertGoesStraightToNotificationCenter() async throws {
+        try await withWorld { world in
+            let options = try await presentation(
+                world,
+                for: content(userInfo: [ServerAlerter.notificationURLKey: "https://example.com/alert"])
+            )
+            #expect(options == [.list])
+        }
+    }
+
     @Test func unknownCommandsFallBackToABanner() async throws {
         try await withWorld { world in
             let options = try await presentation(
@@ -278,6 +295,24 @@ struct NotificationManagerDelegateTests {
         try await withWorld(servers: servers) { world in
             let completed = try await respond(world, to: content(), action: UNNotificationDefaultActionIdentifier)
             #expect(completed)
+            #expect(world.dispatcher.lastNotificationSent == nil)
+        }
+    }
+
+    /// A security alert the app posted itself belongs to no server: a tap opens the alert's link.
+    @Test func aTapOnAnAlertOpensItsLink() async throws {
+        let previousOpener = URLOpener.shared
+        let opener = MockURLOpener()
+        URLOpener.shared = opener
+        defer { URLOpener.shared = previousOpener }
+        try await withWorld { world in
+            let completed = try await respond(
+                world,
+                to: content(userInfo: [ServerAlerter.notificationURLKey: "https://example.com/alert"]),
+                action: UNNotificationDefaultActionIdentifier
+            )
+            #expect(completed)
+            #expect(opener.openedURLs.map(\.url.absoluteString) == ["https://example.com/alert"])
         }
     }
 
@@ -295,6 +330,48 @@ struct NotificationManagerDelegateTests {
                 action: "CUSTOM_ACTION"
             )
             #expect(completed)
+            let sent = try #require(world.dispatcher.lastNotificationSent)
+            #expect(sent.id == .notificationActionFailed)
+            #expect(sent.body == L10n.NotificationActionFailed.body)
+        }
+    }
+
+    @Test func aFailedActionNamesTheActionInTheFailureNotification() async throws {
+        let servers = FakeServerManager()
+        var info = ServerInfo.fake()
+        info.connection.set(address: nil, for: .external)
+        _ = servers.add(identifier: .init(rawValue: "offline"), serverInfo: info)
+        try await withWorld(servers: servers) { world in
+            let completed = try await respond(
+                world,
+                to: content(userInfo: ["actions": [["action": "TURN_ON_TEA", "title": "Turn Back On"]]]),
+                action: "TURN_ON_TEA"
+            )
+            #expect(completed)
+            let sent = try #require(world.dispatcher.lastNotificationSent)
+            #expect(sent.id == .notificationActionFailed)
+            #expect(sent.title == L10n.NotificationActionFailed.title)
+            #expect(sent.body == L10n.NotificationActionFailed.bodyWithAction("Turn Back On"))
+        }
+    }
+
+    @Test func aCancelledActionRequestTellsTheUser() async throws {
+        let servers = FakeServerManager()
+        let server = servers.addFake()
+        let previousCachedApis = Current.cachedApis
+        defer { Current.cachedApis = previousCachedApis }
+        Current.setCachedApi(CancelledPushActionAPI(server: server), for: server.identifier)
+
+        try await withWorld(servers: servers) { world in
+            let completed = try await respond(
+                world,
+                to: content(userInfo: ["actions": [["action": "TURN_ON_TEA", "title": "Turn Back On"]]]),
+                action: "TURN_ON_TEA"
+            )
+            #expect(completed)
+            let sent = try #require(world.dispatcher.lastNotificationSent)
+            #expect(sent.id == .notificationActionFailed)
+            #expect(sent.body == L10n.NotificationActionFailed.bodyWithAction("Turn Back On"))
         }
     }
 
@@ -334,6 +411,25 @@ struct NotificationManagerDelegateTests {
             #expect(runKioskCommand(world, "kiosk_set_screensaver_brightness"))
             let stillDimmed = try storedKiosk(world)
             #expect(stillDimmed?.screensaver.dimLevel == dimLevel)
+        }
+    }
+
+    @Test func keepScreenOnCommandUpdatesTheKioskSettings() async throws {
+        try await withWorld { world in
+            #expect(runKioskCommand(world, "kiosk_set_keep_screen_on", userInfo: ["enabled": true]))
+            let kept = try storedKiosk(world)
+            #expect(kept?.keepScreenOn == true)
+            #expect(runKioskCommand(world, "kiosk_set_keep_screen_on"))
+            let unchanged = try storedKiosk(world)
+            #expect(unchanged?.keepScreenOn == true)
+
+            #expect(runKioskCommand(
+                world,
+                "kiosk_set_keep_screen_on",
+                userInfo: ["homeassistant": ["enabled": false]]
+            ))
+            let released = try storedKiosk(world)
+            #expect(released?.keepScreenOn == false)
         }
     }
 

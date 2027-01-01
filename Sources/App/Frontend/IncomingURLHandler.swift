@@ -1,6 +1,7 @@
 import CallbackURLKit
 import CoreSpotlight
 import Foundation
+import HADevicePairing
 import HAKit
 import HAKit_PromiseKit
 import PromiseKit
@@ -13,8 +14,26 @@ class IncomingURLHandler {
     /// Shows a camera in the native player over the frontend. Replaced by tests, which have no
     /// frontend to present on.
     lazy var presentCamera: (_ entityId: String, _ serverId: String?) -> Void = { [weak self] entityId, serverId in
-        self?.presentOverFrontend { webViewController in
-            CameraOverlayPresenter.shared.show(entityId: entityId, serverId: serverId, on: webViewController)
+        self?.presentOverFrontend { frontend in
+            frontend.cameraOverlayPresenter.show(entityId: entityId, serverId: serverId, on: frontend)
+        }
+    }
+
+    /// Whether the App Labs native pages stand where the web frontend would. Replaced by tests.
+    lazy var isNativeHomeEnabled: () -> Bool = { NativeHomeState.shared.isEnabled }
+    /// Follows a My Home Assistant link in the native pages, once they are there to show where it
+    /// leads; in Safari, as ever, should the frontend turn out to be the web one. Replaced by tests.
+    lazy var openMyLinkNatively: (_ url: URL) -> Void = { [weak self] url in
+        guard let self else { return }
+        // The handler is held until there is a frontend: it is a throwaway made for this one link.
+        presentOverFrontend { frontend in
+            if let nativeFrontend = frontend as? NativeHomeFrontend {
+                Task { @MainActor in
+                    nativeFrontend.open(myLink: url)
+                }
+            } else {
+                self.showMyInSafari(for: url)
+            }
         }
     }
 
@@ -39,7 +58,10 @@ class IncomingURLHandler {
     // swiftlint:disable cyclomatic_complexity
     @discardableResult
     func handle(url: URL) -> Bool {
-        Current.Log.verbose("Received URL: \(url)")
+        Current.Log
+            .verbose(
+                "Received URL: \(Self.isPairingCode(url) ? "the code of a device" : LogRedaction.redactQuery(of: url))"
+            )
         var serviceData: [String: String] = [:]
         if let queryItems = url.queryItems {
             serviceData = queryItems
@@ -53,8 +75,20 @@ class IncomingURLHandler {
         // Restrict to web schemes since `showMy(for:)` presents an `SFSafariViewController`, which only
         // supports http/https; this also prevents a crafted `homeassistant://my.home-assistant.io/...`
         // from reaching Safari.
-        if ["http", "https"].contains(url.scheme?.lowercased()), host.lowercased() == "my.home-assistant.io" {
-            return showMy(for: url)
+        if ["http", "https"].contains(url.scheme?.lowercased()) {
+            if host.lowercased() == "my.home-assistant.io" {
+                return showMy(for: url)
+            }
+            // Any other web link is one of the app's universal links on `www.home-assistant.io` (NFC tags,
+            // `/ios/...?url=` links, `/get-mobile-app` from install QR codes), so route it the same way as
+            // when it arrives as a user activity. One with nothing to route, like `/get-mobile-app`, was
+            // only meant to open the app, which has happened.
+            let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
+            activity.webpageURL = url
+            if !handle(userActivity: activity) {
+                Current.Log.info("Opened by a web link with nothing to route: \(LogRedaction.redactQuery(of: url))")
+            }
+            return true
         }
 
         if let requestedAction = IncomingURLAction(rawValue: host.lowercased()) {
@@ -84,7 +118,7 @@ class IncomingURLHandler {
                 )
             case .camera:
                 guard let entityId = serviceData["entityId"] else {
-                    Current.Log.error("No entity found for open camera URL: \(url)")
+                    Current.Log.error("No entity found for open camera URL: \(LogRedaction.redactQuery(of: url))")
                     return false
                 }
                 let serverId = serviceData["serverId"]
@@ -182,20 +216,37 @@ class IncomingURLHandler {
                     $0.identifier.rawValue == serverId
                 }) ?? Current.servers.all.first else { return false }
 
-                presentOverFrontend { webViewController in
-                    webViewController.webViewExternalMessageHandler.showAssist(
-                        server: server,
-                        pipeline: pipelineId,
-                        autoStartRecording: startlistening
-                    )
+                let showAssist: (any WebFrontend) -> Void = { frontend in
+                    if let nativeFrontend = frontend as? NativeHomeFrontend {
+                        // The App Labs native home has no web view to go through: Assist opens
+                        // over its pages.
+                        Task { @MainActor in
+                            nativeFrontend.showAssist(
+                                server: server,
+                                pipelineId: pipelineId,
+                                startsListening: startlistening
+                            )
+                        }
+                    } else if let webViewController = frontend as? WebViewController {
+                        webViewController.webViewExternalMessageHandler.showAssist(
+                            server: server,
+                            pipeline: pipelineId,
+                            autoStartRecording: startlistening
+                        )
+                    }
+                }
+                if AssistSession.shared.inProgress {
+                    Current.sceneManager.withFrontend(showAssist)
+                } else {
+                    presentOverFrontend(showAssist)
                 }
             case .createCustomWidget:
-                presentOverFrontend { webViewController in
+                presentOverFrontend { frontend in
                     let mainView = CustomWidgetsListView()
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) {
                                 CloseButton {
-                                    webViewController.dismissOverlayController(
+                                    frontend.dismissOverlayController(
                                         animated: true,
                                         completion: nil
                                     )
@@ -207,11 +258,11 @@ class IncomingURLHandler {
                             mainView
                         }
                     ))
-                    webViewController.presentOverlayController(controller: controller, animated: true)
+                    frontend.presentOverlayController(controller: controller, animated: true)
                 }
             case .invite:
                 // homeassistant://invite#url=http%3A%2F%2Fhomeassistant.local%3A8123
-                Current.Log.verbose("Received Home Assistant invitation URL: \(url)")
+                Current.Log.verbose("Received Home Assistant invitation URL: \(LogRedaction.redactQuery(of: url))")
                 guard let fragment = url.fragment else {
                     Current.Log.error("Home Assistant invitation does not contain a fragment (e.g. #url=...)")
                     return false
@@ -230,7 +281,7 @@ class IncomingURLHandler {
                 coordinator.showSettings()
             }
         } else {
-            Current.Log.warning("Can't route incoming URL: \(url)")
+            Current.Log.warning("Can't route incoming URL: \(LogRedaction.redactQuery(of: url))")
             showAlert(title: L10n.errorLabel, message: L10n.UrlHandler.NoService.message(url.host!))
         }
         return true
@@ -238,6 +289,16 @@ class IncomingURLHandler {
 
     @discardableResult
     func handle(userActivity: NSUserActivity) -> Bool {
+        // Before anything is logged: the link holds the address of a device at home.
+        if let url = userActivity.webpageURL, PairingOffer.isOffer(url) {
+            signInAppleTV(link: url)
+            return true
+        }
+        if let url = userActivity.webpageURL, WatchPairingOffer.isOffer(url) {
+            signInAppleWatch(link: url)
+            return true
+        }
+
         Current.Log.info(userActivity)
 
         if userActivity.activityType == CSSearchableItemActionType,
@@ -294,8 +355,9 @@ class IncomingURLHandler {
             case HAApplicationShortcutItem.openSettings.rawValue:
                 if Current.isCatalyst, Current.settingsStore.macNativeFeaturesOnly {
                     // Close window to avoid empty window left behind
-                    for scene in UIApplication.shared.connectedScenes where scene is UIWindowScene {
-                        UIApplication.shared.requestSceneSessionDestruction(
+                    let application = Current.sceneManager.application()
+                    for scene in application.connectedScenes where scene is UIWindowScene {
+                        application.requestSceneSessionDestruction(
                             scene.session,
                             options: nil,
                             errorHandler: nil
@@ -588,20 +650,70 @@ class IncomingURLHandler {
         return object
     }
 
+    /// Signs in the Apple TV whose QR code was opened with the system's camera.
+    private func signInAppleTV(link: URL) {
+        do {
+            let offer = try PairingOffer(link: link.absoluteString)
+            // An address can be entered in an app that is still being set up.
+            presentSignIn(UIHostingController(rootView: AppleTVSignInView(offer: offer)))
+        } catch {
+            presentSignInError(title: L10n.Settings.AppleTv.Error.title, error: error)
+        }
+    }
+
+    /// Signs in the Apple Watch whose QR code was opened with the system's camera.
+    private func signInAppleWatch(link: URL) {
+        do {
+            let offer = try WatchPairingOffer(link: link.absoluteString)
+            if Current.servers.all.isEmpty {
+                MainActor.assumeIsolated { AppleWatchSignInStore.shared.pendingOffer = offer }
+            }
+            presentSignIn(UIHostingController(rootView: AppleWatchSignInView(offer: offer)))
+        } catch {
+            presentSignInError(title: L10n.Settings.AppleWatch.SignIn.Error.title, error: error)
+        }
+    }
+
+    private func presentSignIn(_ controller: UIViewController) {
+        guard !Current.servers.all.isEmpty else {
+            // An app that is still being set up has no frontend.
+            coordinator?.present(controller, animated: true, completion: nil)
+            return
+        }
+        presentOverFrontend { frontend in
+            frontend.presentOverlayController(controller: controller, animated: true)
+        }
+    }
+
+    private func presentSignInError(title: String, error: Error) {
+        let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L10n.okLabel, style: .default))
+        // Not over the frontend: an app that is still being set up has none.
+        coordinator?.present(alert, animated: true, completion: nil)
+    }
+
+    /// Whether a link signs in a device at home, which is no one else's to read in a log.
+    private static func isPairingCode(_ url: URL) -> Bool {
+        PairingOffer.isOffer(url) || WatchPairingOffer.isOffer(url)
+    }
+
     /// Clears whatever is on screen — SwiftUI sheets included — before handing the frontend to `present`.
     /// A link that opens the app to launch something has to take over from the content the user had open,
     /// otherwise presenting over the web view fails and the link looks ignored.
-    private func presentOverFrontend(_ present: @escaping (WebViewController) -> Void) {
+    ///
+    /// The frontend is whichever is on screen: the web view, or the app's own pages with the App Labs
+    /// native home on.
+    private func presentOverFrontend(_ present: @escaping (any WebFrontend) -> Void) {
         // The handler is a throwaway created per incoming link, so the coordinator is captured up front
         // rather than reached through `self`, which is gone by the time the promise resolves.
         let appCoordinator: AppCoordinator? = coordinator
-        Current.sceneManager.webViewControllerPromise.done { webViewController in
+        Current.sceneManager.withFrontend { frontend in
             guard let appCoordinator else {
-                present(webViewController)
+                present(frontend)
                 return
             }
             appCoordinator.dismissPresentedContent {
-                present(webViewController)
+                present(frontend)
             }
         }
     }
@@ -611,9 +723,13 @@ class IncomingURLHandler {
     /// the screen over, so a sheet the user opened stays where it was.
     private func presentOnTopmost(_ controller: UIViewController, animated: Bool = true) {
         let appCoordinator: AppCoordinator? = coordinator
-        Current.sceneManager.webViewControllerPromise.done { webViewController in
+        Current.sceneManager.withFrontend { frontend in
             guard let appCoordinator else {
-                webViewController.present(controller, animated: animated, completion: nil)
+                if let webViewController = frontend as? UIViewController {
+                    webViewController.present(controller, animated: animated, completion: nil)
+                } else {
+                    frontend.presentOverlayController(controller: controller, animated: animated)
+                }
                 return
             }
             appCoordinator.present(controller, animated: animated, completion: nil)
@@ -710,6 +826,18 @@ class IncomingURLHandler {
     }
 
     private func showMy(for url: URL) -> Bool {
+        // With the App Labs native pages on, the link is followed in them: there is no frontend
+        // for the website to send the app back to.
+        if isNativeHomeEnabled(), MyLink(url: url) != nil {
+            openMyLinkNatively(url)
+            return true
+        }
+
+        return showMyInSafari(for: url)
+    }
+
+    @discardableResult
+    private func showMyInSafari(for url: URL) -> Bool {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             Current.Log.info("couldn't create url components out of \(url)")
             return false
@@ -975,7 +1103,7 @@ extension IncomingURLHandler {
         let components = fullServiceName.components(separatedBy: ".")
 
         guard components.count == 2, !components[0].isEmpty, !components[1].isEmpty else {
-            Current.Log.error("invalid call service target in URL: \(url)")
+            Current.Log.error("invalid call service target in URL: \(LogRedaction.redactQuery(of: url))")
             return nil
         }
 

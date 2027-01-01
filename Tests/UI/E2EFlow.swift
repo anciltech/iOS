@@ -1,11 +1,13 @@
+import UserNotifications
 import XCTest
 
 /// The steps the end-to-end tests share, driven against a Home Assistant started from `.github/e2e`.
 final class E2EFlow {
     enum Timeout {
         static let screen: TimeInterval = 30
-        static let frontend: TimeInterval = 120
+        static let frontend: TimeInterval = 240
         static let optional: TimeInterval = 10
+        static let loginReload: TimeInterval = 60
     }
 
     /// Overridable through the runner's environment: `xcodebuild` forwards any `TEST_RUNNER_`
@@ -62,23 +64,54 @@ final class E2EFlow {
     }
 
     func onboard(importingClientCertificate: Bool = false) {
-        connectToInstance()
-        if importingClientCertificate {
-            importClientCertificate()
+        waitForNotificationServer()
+        tap(app.buttons[.onboardingWelcomeContinue], timeout: Timeout.screen, "welcome screen")
+        logInThroughManualEntry(importingClientCertificate: importingClientCertificate)
+        if !reachedDeviceNameScreen() {
+            retryAfterConnectionError()
+            logInThroughManualEntry(importingClientCertificate: importingClientCertificate)
+            XCTAssertTrue(reachedDeviceNameScreen(), "Onboarding failed to connect twice in a row")
         }
-        logIn()
         nameDevice()
         answerPermissions()
         grantNotificationPermission()
     }
 
+    private func logInThroughManualEntry(importingClientCertificate: Bool) {
+        connectThroughManualEntry()
+        if importingClientCertificate {
+            importClientCertificate()
+        }
+        logIn()
+    }
+
+    private func reachedDeviceNameScreen() -> Bool {
+        let identifiers = [AccessibilityIdentifier.onboardingDeviceNameSave, .connectionErrorClose].map(\.rawValue)
+        let outcome = app.buttons.matching(NSPredicate(format: "identifier IN %@", identifiers)).firstMatch
+        let deadline = Date().addingTimeInterval(Timeout.frontend)
+        while !outcome.exists, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(2))
+        }
+        guard outcome.exists else {
+            XCTFail("Timed out waiting for the device name screen")
+            return true
+        }
+        return outcome.identifier != AccessibilityIdentifier.connectionErrorClose.rawValue
+    }
+
+    private func retryAfterConnectionError() {
+        XCTContext.runActivity(named: "Onboarding stopped on a connection error; connecting again") { activity in
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.name = "Onboarding connection error"
+            screenshot.lifetime = .keepAlways
+            activity.add(screenshot)
+            dismiss(app.buttons[.connectionErrorClose], "onboarding connection error")
+        }
+    }
+
     func addServer(at url: String) {
         tap(app.buttons[.settingsAddServer], timeout: Timeout.screen, "add server button")
-        tap(app.buttons[.onboardingServersManualEntry], timeout: Timeout.screen, "servers list")
-        let urlField = app.textFields.firstMatch
-        wait(for: urlField, timeout: Timeout.screen, "manual URL entry field")
-        type(url, into: urlField, "manual URL entry field")
-        tap(app.buttons[.onboardingManualEntryConnect], timeout: Timeout.screen, "connect button")
+        connectThroughManualEntry(to: url)
         logIn(in: webViewShowingLogin(timeout: Timeout.frontend))
         nameDevice()
         tapIfPresent(app.buttons[.onboardingLocalOnlyDisclaimerContinue], timeout: Timeout.screen)
@@ -104,12 +137,16 @@ final class E2EFlow {
             }
             logIn(in: webViewShowingLogin(timeout: Timeout.frontend))
         }
+        // The login sheet stays up until every server is registered, and while it is up the screen behind
+        // it is hidden from the accessibility tree: its button already counts as gone, and the login's own
+        // web view passes for the frontend. Without this the flow moves on while registration is running.
+        waitUntilGone(app.buttons[.loginRefresh], timeout: Timeout.frontend, "login sheet")
         waitUntilGone(
             app.buttons[.restoredRegistrationsNewDevice],
             timeout: Timeout.frontend,
             "restored registrations screen"
         )
-        wait(for: app.webViews.firstMatch, timeout: Timeout.frontend, "frontend after registering")
+        waitForFrontend("frontend after registering")
     }
 
     func replaceOldDevice() {
@@ -120,7 +157,7 @@ final class E2EFlow {
             timeout: Timeout.frontend,
             "restored registrations screen"
         )
-        wait(for: app.webViews.firstMatch, timeout: Timeout.frontend, "frontend after replacing")
+        waitForFrontend("frontend after replacing")
     }
 
     func cancelSettingUpAsNewDevice() {
@@ -164,10 +201,10 @@ final class E2EFlow {
     }
 
     func scrollTo(_ element: XCUIElement, _ description: String) {
-        for _ in 0 ..< 8 where !(element.exists && element.isHittable) {
+        for _ in 0 ..< 8 where !Self.canTap(element) {
             app.swipeUp()
         }
-        XCTAssertTrue(element.isHittable, "Could not scroll to the \(description)")
+        XCTAssertTrue(Self.canTap(element), "Could not scroll to the \(description)")
     }
 
     func waitUntilGone(_ element: XCUIElement, timeout: TimeInterval, _ description: String) {
@@ -182,13 +219,12 @@ final class E2EFlow {
 
     // MARK: - Steps
 
-    func connectToInstance() {
-        tap(app.buttons[.onboardingWelcomeContinue], timeout: Timeout.screen, "welcome screen")
+    func connectThroughManualEntry(to url: String = Instance.url) {
         tap(app.buttons[.onboardingServersManualEntry], timeout: Timeout.screen, "servers list")
 
         let urlField = app.textFields.firstMatch
         wait(for: urlField, timeout: Timeout.screen, "manual URL entry field")
-        type(Instance.url, into: urlField, "manual URL entry field")
+        type(url, into: urlField, "manual URL entry field")
 
         tap(app.buttons[.onboardingManualEntryConnect], timeout: Timeout.screen, "connect button")
     }
@@ -207,7 +243,7 @@ final class E2EFlow {
     }
 
     func logIn(in loginWebView: XCUIElement? = nil) {
-        let webView = loginWebView ?? app.webViews.firstMatch
+        let webView = loginWebView ?? webViewShowingLogin(timeout: Timeout.frontend)
         wait(for: webView, timeout: Timeout.frontend, "login web view")
 
         let username = webView.textFields.firstMatch
@@ -226,8 +262,6 @@ final class E2EFlow {
 
         // Return submits the form; its button renders inside a shadow root and cannot be tapped.
         password.typeText("\n")
-
-        tapIfPresent(webElement(labelContaining: "authorize", in: webView), timeout: Timeout.optional)
     }
 
     func nameDevice() {
@@ -273,17 +307,39 @@ final class E2EFlow {
         tap(app.buttons[.onboardingHomeNetworkNext], timeout: Timeout.screen, "home network screen")
     }
 
-    func grantNotificationPermission() {
-        // The sheet is posted a few seconds after the frontend paints, so the wait for it starts
-        // once that has happened rather than covering both and stalling if it never arrives.
-        wait(for: app.webViews.firstMatch, timeout: Timeout.frontend, "frontend")
+    /// On a freshly erased simulator, SpringBoard only starts serving notification settings a few minutes
+    /// after booting, and until then nobody's request for them is answered. The app asks once, shortly
+    /// after the frontend loads, and only shows its permission request once the answer arrives, so a
+    /// flow that gets there first never sees the request. The runner's own request comes back once
+    /// SpringBoard is ready.
+    private func waitForNotificationServer() {
+        let answered = XCTestExpectation(description: "Notification settings answered")
+        UNUserNotificationCenter.current().getNotificationSettings { _ in answered.fulfill() }
+        XCTAssertEqual(
+            XCTWaiter().wait(for: [answered], timeout: Timeout.frontend),
+            .completed,
+            "The simulator never answered a request for notification settings"
+        )
+    }
+
+    /// Whether this run has answered the app's notification permission request.
+    private(set) var answeredNotificationPermission = false
+
+    /// Allows notifications when the app asks, waiting `timeout` for the request. Returns whether it asked.
+    @discardableResult
+    func grantNotificationPermission(timeout: TimeInterval = Timeout.screen) -> Bool {
+        // The sheet is posted once the frontend has loaded, so the wait for it starts once that has
+        // happened rather than covering both and stalling if it never arrives.
+        waitForFrontend("frontend")
 
         let request = app.buttons[.notificationPermissionRequestPrimary]
-        guard request.waitForExistence(timeout: Timeout.screen) else { return }
+        guard request.waitForExistence(timeout: timeout) else { return false }
 
         dismiss(request, "notification permission sheet")
         // Both of the sheet's buttons ask iOS the same question, so the alert always follows.
         allowSystemAlert(timeout: Timeout.screen, "notification permission alert")
+        answeredNotificationPermission = true
+        return true
     }
 
     func openNativeSettingsFromFrontend() {
@@ -307,10 +363,18 @@ final class E2EFlow {
 
     func webViewShowingLogin(timeout: TimeInterval) -> XCUIElement {
         let deadline = Date().addingTimeInterval(timeout)
+        var reloadAt = Date().addingTimeInterval(Timeout.loginReload)
         repeat {
             let webViews = app.webViews.allElementsBoundByIndex
             if let webView = webViews.last(where: { $0.textFields.firstMatch.exists }) {
                 return webView
+            }
+            if Date() >= reloadAt {
+                let refresh = app.buttons[.loginRefresh].firstMatch
+                if Self.canTap(refresh) {
+                    refresh.tap()
+                }
+                reloadAt = Date().addingTimeInterval(Timeout.loginReload)
             }
             RunLoop.current.run(until: Date().addingTimeInterval(1))
         } while Date() < deadline
@@ -320,6 +384,18 @@ final class E2EFlow {
     }
 
     // MARK: - Helpers
+
+    /// The web view is there from the first frame, behind the app's stand-by loader, so it says nothing
+    /// about the frontend. The loader only comes down once the frontend reports it has loaded, and goes
+    /// back up while the page reloads, as it does when its web content process is terminated.
+    func waitForFrontend(_ description: String) {
+        wait(for: app.webViews.firstMatch, timeout: Timeout.frontend, description)
+        waitUntilGone(
+            app.descendants(matching: .any)[.frontendStandBy],
+            timeout: Timeout.frontend,
+            "loader in front of the \(description)"
+        )
+    }
 
     func wait(for element: XCUIElement, timeout: TimeInterval, _ description: String) {
         XCTAssertTrue(element.waitForExistence(timeout: timeout), "Timed out waiting for the \(description)")
@@ -376,7 +452,7 @@ final class E2EFlow {
         wait(for: element, timeout: timeout, description)
 
         for _ in 0 ..< 3 {
-            if element.isHittable {
+            if Self.canTap(element) {
                 element.tap()
             }
             if isHittable(target, within: Timeout.optional) {
@@ -389,15 +465,22 @@ final class E2EFlow {
 
     func isHittable(_ element: XCUIElement, within timeout: TimeInterval) -> Bool {
         let hittable = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "isHittable == true"),
+            predicate: NSPredicate { object, _ in
+                guard let element = object as? XCUIElement else { return false }
+                return Self.canTap(element)
+            },
             object: element
         )
         return XCTWaiter().wait(for: [hittable], timeout: timeout) == .completed
     }
 
-    func webElement(labelContaining text: String, in webView: XCUIElement? = nil) -> XCUIElement {
+    static func canTap(_ element: XCUIElement) -> Bool {
+        element.exists && !element.frame.isEmpty && element.isHittable
+    }
+
+    func webElement(labelContaining text: String) -> XCUIElement {
         let predicate = NSPredicate(format: "label CONTAINS[c] %@", text)
-        let webView = webView ?? app.webViews.firstMatch
+        let webView = app.webViews.firstMatch
 
         // Links and buttons first: a row's label usually also matches the static text inside it,
         // and tapping that does not activate the row.
@@ -416,7 +499,7 @@ final class E2EFlow {
         wait(for: element, timeout: timeout, description)
 
         var scrolls = 0
-        while !element.isHittable, scrolls < 3 {
+        while !Self.canTap(element), scrolls < 3 {
             app.webViews.firstMatch.swipeUp()
             scrolls += 1
         }
@@ -429,7 +512,7 @@ final class E2EFlow {
     func dismiss(_ element: XCUIElement, _ description: String) {
         for _ in 0 ..< 3 {
             guard element.exists else { return }
-            if element.isHittable {
+            if Self.canTap(element) {
                 element.tap()
             }
             if element.waitForNonExistence(timeout: Timeout.optional) {
